@@ -155,21 +155,20 @@ class _CheckList(tk.Frame):
                 legacy: str = "", command=None):
         row = tk.Frame(self._inner, bg=PANEL)
         row.pack(fill="x", padx=6, pady=2)
+        row.columnconfigure(1, weight=1)
         ttk.Checkbutton(row, variable=var, style="Panel.TCheckbutton",
-                        command=command).pack(side="left")
+                        command=command).grid(row=0, column=0, sticky="w")
+        tk.Label(row, text=label, bg=PANEL, fg=FG,
+                 font=("Segoe UI", 9, "bold")).grid(row=0, column=1, sticky="w")
         if badge:
-            tk.Label(row, text=badge, width=2, bg=PANEL,
-                     fg=badge_colour, font=("Segoe UI", 9)).pack(side="right", padx=(4, 0))
-        col = tk.Frame(row, bg=PANEL)
-        col.pack(side="left", fill="x", expand=True)
-        tk.Label(col, text=label, bg=PANEL, fg=FG,
-                 font=("Segoe UI", 9, "bold")).pack(anchor="w")
+            tk.Label(row, text=badge, width=2, bg=PANEL, fg=badge_colour,
+                     font=("Segoe UI", 9)).grid(row=0, column=2, sticky="e", padx=(4, 0))
         if sub:
-            tk.Label(col, text=sub, bg=PANEL, fg=FG_DIM,
-                     font=("Segoe UI", 8), justify="left").pack(anchor="w")
+            tk.Label(row, text=sub, bg=PANEL, fg=FG_DIM, font=("Segoe UI", 8),
+                     justify="left").grid(row=1, column=1, columnspan=2, sticky="w")
         if legacy:
-            tk.Label(col, text=legacy, bg=PANEL, fg=FG_DIM,
-                     font=("Segoe UI", 7), justify="left").pack(anchor="w", padx=(10, 0))
+            tk.Label(row, text=legacy, bg=PANEL, fg=FG_DIM, font=("Segoe UI", 7),
+                     justify="left").grid(row=2, column=1, columnspan=2, sticky="w", padx=(10, 0))
 
 
 def mod_row_labels(info: up.ModInfo) -> tuple:
@@ -429,7 +428,7 @@ class App(tk.Tk):
             s.map(style,
                 background=[("active", PANEL)],
                 foreground=[("disabled", FG_DIM), ("active", FG)])
-        s.configure("Panel.TCheckbutton", background=PANEL, foreground=FG)
+        s.configure("Panel.TCheckbutton", background=PANEL, foreground=FG, padding=0)
         s.map("Panel.TCheckbutton",
             background=[("active", PANEL)])
 
@@ -555,6 +554,7 @@ class App(tk.Tk):
             "prefer_preview": self._prefer_preview.get(),
             "prefer_ext":  self._prefer_ext.get(),
             "patch_note":  self._patch_note_var.get(),
+            "use_changelog": self._use_changelog.get(),
             "selected_mods": {str(r.info.path) for r in self._rows if r.var.get()},
         }
 
@@ -583,6 +583,7 @@ class App(tk.Tk):
         self._prefer_preview.set(state["prefer_preview"])
         self._prefer_ext.set(state["prefer_ext"])
         self._patch_note_var.set(state["patch_note"])
+        self._use_changelog.set(state["use_changelog"])
 
         for folder in self.rstate.folders:
             self.folder_list.insert("end", folder)
@@ -1043,14 +1044,17 @@ class App(tk.Tk):
         self._patch_note_var = tk.StringVar()
         ttk.Entry(note_row, textvariable=self._patch_note_var).pack(
             side="left", fill="x", expand=True)
-        tk.Label(note_row, text="(sent with Contents uploads)", bg=BG, fg=FG_DIM,
-                 font=("Segoe UI", 8)).pack(side="left", padx=(6, 0))
+        self._use_changelog = tk.BooleanVar(value=opts.get("use_changelog", True))
+        ttk.Checkbutton(note_row, text="Use latest ChangeLog entry when blank",
+                        variable=self._use_changelog,
+                        command=self._persist_upload_options).pack(side="left", padx=(8, 0))
 
     def _persist_upload_options(self):
         config = up.load_config()
         config["options"] = {
             "prefer_preview": self._prefer_preview.get(),
             "prefer_ext": self._prefer_ext.get().strip().lstrip(".") or "gif",
+            "use_changelog": self._use_changelog.get(),
         }
         up.save_config(config)
         self._config.update(options=config["options"])
@@ -1060,6 +1064,7 @@ class App(tk.Tk):
         return up.UploadOptions(
             prefer_ext=ext if self._prefer_preview.get() and ext else None,
             patch_note=self._patch_note_var.get(),
+            use_changelog=self._use_changelog.get(),
         )
 
     # --- Bridge — regex → upload -------------------------------------

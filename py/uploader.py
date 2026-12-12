@@ -333,6 +333,71 @@ class ModInfo:
         return "ModInfo(%s)" % self.name
 
 
+# --- Changelog (mirrors chuckleberryFinnModding_modChangelog.lua) -------------
+
+CHANGELOG_NAMES = ("ChangeLog.txt", "ChangeLog.md", "ChangeLog.bbcode")
+_TXT_ENTRY = re.compile(r"\[ ([^\]]+) \](.*?)\[ ------ \]", re.DOTALL)
+_MD_ENTRY = re.compile(r"###\s*(.*?)\s*###\s*(.*?)\s*#", re.DOTALL)
+_BB_CONFIG = re.compile(r"\[alert_config\].*?\n?\[/alert_config\]\n?", re.DOTALL | re.IGNORECASE)
+
+
+def _find_case_insensitive(folder: Path, name: str) -> Path | None:
+    if not folder.is_dir():
+        return None
+    target = name.lower()
+    return next((p for p in folder.iterdir() if p.is_file() and p.name.lower() == target), None)
+
+
+def find_changelog(mod: ModFolder) -> Path | None:
+    """B42 locations (newest version folder, then common/) first; the B41 root only as a fallback."""
+    versions = sorted((p for p in mod.root.iterdir()
+                       if p.is_dir() and p.name != "common" and version_from_name(p.name) >= B42_MIN_VERSION),
+                      key=lambda p: version_from_name(p.name), reverse=True)
+    for roots in (versions + [mod.root / "common"], [mod.root]):
+        for name in CHANGELOG_NAMES:
+            for root in roots:
+                for folder in (root / "media", root):
+                    found = _find_case_insensitive(folder, name)
+                    if found:
+                        return found
+    return None
+
+
+def latest_changelog_entry(path: Path) -> tuple | None:
+    """(title, contents) of the newest entry, or None."""
+    text = path.read_text(encoding="utf-8-sig", errors="replace").replace("\r\n", "\n")
+    suffix = path.suffix.lower()
+
+    if suffix == ".bbcode":
+        text = _BB_CONFIG.sub("", text)
+        m = re.search(r"\[quote\]\s*\n?([^\n]+)", text, re.IGNORECASE) or re.search(r"^\s*([^\n]+)", text)
+        title = m.group(1).strip() if m else ""
+        if title:
+            text = text.replace(title + "\n", "", 1) if title + "\n" in text else text.replace(title, "", 1)
+        contents = text.strip()
+        return (title, contents) if title or contents else None
+
+    pattern = _MD_ENTRY if suffix == ".md" else _TXT_ENTRY
+    entries = [(t.strip(), re.sub(r"^\s*\n", "", c, count=1).rstrip())
+               for t, c in pattern.findall(text) if t.strip() != "ALERT_CONFIG"]
+    return entries[-1] if entries else None
+
+
+def changelog_note(mods: list) -> str:
+    """Latest changelog entry per mod; labelled by mod name when an item has more than one."""
+    notes = []
+    for mod in mods:
+        path = find_changelog(mod)
+        entry = latest_changelog_entry(path) if path else None
+        if entry:
+            note = (entry[0] + "\n" + entry[1]).strip()
+            if note and note not in (n for _, n in notes):
+                notes.append((mod.name, note))
+    if len(notes) == 1:
+        return notes[0][1]
+    return "\n\n".join("[b]%s[/b]\n%s" % (name, note) for name, note in notes)
+
+
 # --- Preview ------------------------------------------------------------------
 
 def image_info(path: Path) -> dict | None:
@@ -465,6 +530,18 @@ _COMPONENT_LABELS = {
 class UploadOptions:
     prefer_ext: str | None = None
     patch_note: str = ""
+    use_changelog: bool = True
+
+
+def resolve_patch_note(mods: list, options: UploadOptions) -> tuple:
+    """(note, source): the typed note wins, otherwise the latest ChangeLog entry."""
+    if options.patch_note.strip():
+        return options.patch_note.strip(), "typed"
+    if options.use_changelog:
+        note = changelog_note(mods)
+        if note:
+            return note, "changelog"
+    return "", ""
 
 
 def describe_components(components) -> str:
@@ -534,8 +611,12 @@ def build_command(exe: Path, mod_dir: Path, components, options: UploadOptions, 
         contents = mod_dir / "Contents"
         if contents.is_dir():
             cmd += ["-c", str(contents)]
-        if options.patch_note.strip():
-            note_file = _write_temp(options.patch_note.strip() + "\n", ".bbcode")
+        note, source = resolve_patch_note(mods, options)
+        if note:
+            print("    Patch note (%s):" % ("latest ChangeLog entry" if source == "changelog" else "typed"))
+            for line in note.splitlines():
+                print("      | " + line)
+            note_file = _write_temp(note + "\n", ".bbcode")
             temp_files.append(note_file)
             cmd += ["--patchNote", str(note_file)]
 
@@ -627,6 +708,9 @@ def main():
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--reset", action="store_true")
     parser.add_argument("--prefer", metavar="EXT", help="prefer this preview extension, e.g. gif")
+    parser.add_argument("--note", default="", help="patch note for content uploads")
+    parser.add_argument("--no-changelog", action="store_true",
+                        help="don't fill an empty patch note from ChangeLog.txt/.md/.bbcode")
     args = parser.parse_args()
 
     print("=" * 50)
@@ -657,7 +741,8 @@ def main():
     mod_dirs = get_all_mod_dirs(workshop_dir)
     print("\n  Found %d mod(s).\n" % len(mod_dirs))
     run_direct_upload(mod_dirs, settings["uploader_exe"], args.dry_run,
-                      options=UploadOptions(prefer_ext=args.prefer))
+                      options=UploadOptions(prefer_ext=args.prefer, patch_note=args.note,
+                                          use_changelog=not args.no_changelog))
 
 
 if __name__ == "__main__":

@@ -579,16 +579,126 @@ def preflight(mod_dir: Path, components, options: UploadOptions) -> tuple:
     return problems, notes
 
 
+# --- Command-line safety -----------------------------------------------------
+
+def _argv_is_utf8() -> bool:
+    """SteamUploader reads argv in the Windows ANSI code page, so non-ASCII only survives if that page is UTF-8."""
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        return ctypes.windll.kernel32.GetACP() == 65001
+    except Exception:
+        return False
+
+
+ARGV_UTF8 = _argv_is_utf8()
+
+
+def argv_safe(text: str) -> bool:
+    return ARGV_UTF8 or text.isascii()
+
+
+def argv_path(path: Path) -> str | None:
+    """Path usable on SteamUploader's command line: as-is if ASCII, else the Windows 8.3 short form, else None."""
+    text = str(path)
+    if argv_safe(text):
+        return text
+    if os.name == "nt":
+        try:
+            import ctypes
+            buf = ctypes.create_unicode_buffer(32768)
+            if ctypes.windll.kernel32.GetShortPathNameW(text, buf, len(buf)) and buf.value.isascii():
+                return buf.value
+        except Exception:
+            pass
+    return None
+
+
+class UploadSkipped(Exception):
+    pass
+
+
+def _require_path(path: Path, what: str) -> str:
+    safe = argv_path(path)
+    if safe is None:
+        raise UploadSkipped("%s path has characters SteamUploader can't receive: %s" % (what, path))
+    return safe
+
+
+def _workshop_id(workshop_kv: dict) -> str | None:
+    raw = workshop_kv.get("id") or workshop_kv.get("publishedfileid")
+    return raw if raw and raw.isdigit() else None
+
+
+# --- Steam confirmation -------------------------------------------------------
+
+STEAM_DETAILS_URL = "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/"
+CONFIRM_WAIT_SECONDS = 45
+CONFIRM_POLL_SECONDS = 5
+
+
+def fetch_item_details(workshop_id: str) -> dict | None:
+    """Public item details from Steam, or None if unreachable, hidden or not found."""
+    import urllib.parse
+    import urllib.request
+    data = urllib.parse.urlencode({"itemcount": 1, "publishedfileids[0]": workshop_id}).encode()
+    try:
+        with urllib.request.urlopen(STEAM_DETAILS_URL, data=data, timeout=15) as resp:
+            details = json.load(resp)["response"]["publishedfiledetails"][0]
+    except (OSError, ValueError, KeyError, IndexError, TypeError):
+        return None
+    return details if details.get("result") == 1 and "time_updated" in details else None
+
+
+def _fmt_time(ts) -> str:
+    import datetime
+    return datetime.datetime.fromtimestamp(int(ts)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def confirm_update(workshop_id: str, before: dict | None, sleep=None) -> tuple:
+    """('confirmed'|'unchanged'|'unchecked', message) by watching Steam's time_updated."""
+    import time
+    sleep = sleep or time.sleep
+    if before is None:
+        return "unchecked", "not checked on Steam (details not public: hidden/friends-only item, or Steam unreachable)"
+    waited = 0
+    after = before
+    while True:
+        latest = fetch_item_details(workshop_id)
+        if latest:
+            after = latest
+            if int(latest["time_updated"]) > int(before["time_updated"]):
+                return "confirmed", "confirmed on Steam (updated %s)" % _fmt_time(latest["time_updated"])
+        if waited >= CONFIRM_WAIT_SECONDS:
+            return "unchanged", ("NOT confirmed: Steam still shows the last update at %s. "
+                                 "Check the item's Change Notes page." % _fmt_time(after["time_updated"]))
+        sleep(CONFIRM_POLL_SECONDS)
+        waited += CONFIRM_POLL_SECONDS
+
+
+_SU_FAILURE = re.compile(r"\[(error|critical)\]|Failed to submit item update", re.IGNORECASE)
+_SU_SUCCESS = re.compile(r"Item update submitted successfully", re.IGNORECASE)
+
+
+# --- Upload -------------------------------------------------------------------
+
 def build_command(exe: Path, mod_dir: Path, components, options: UploadOptions, temp_files: list) -> list:
     workshop_kv = parse_kv_file(mod_dir / "workshop.txt")
     mods = collect_mods(mod_dir)
-    raw_wid = workshop_kv.get("id") or workshop_kv.get("publishedfileid")
-    workshopid = raw_wid if raw_wid and raw_wid.isdigit() else None
+    workshopid = _workshop_id(workshop_kv)
 
     cmd = [str(exe), "-a", str(PZ_APP_ID)]
     cmd += ["-w", workshopid] if workshopid else ["--new"]
     title = workshop_kv.get("title", "").strip() or mod_dir.name
-    cmd += ["-t", title]
+    if argv_safe(title):
+        cmd += ["-t", title]
+    elif workshopid:
+        print("    Title not sent: %r has non-ASCII characters SteamUploader can't receive. "
+              "Steam keeps the current title." % title)
+    else:
+        print("    Title not sent: %r has non-ASCII characters SteamUploader can't receive. "
+              "Set the title on the item's Steam page after it's created." % title)
 
     if "desc_tags" in components:
         desc = submit_description(workshop_kv.get("description", ""), workshopid, mods)
@@ -596,9 +706,13 @@ def build_command(exe: Path, mod_dir: Path, components, options: UploadOptions, 
             print("    Footer: " + text)
         desc_file = _write_temp(desc + "\n", ".bbcode")
         temp_files.append(desc_file)
-        cmd += ["-d", str(desc_file)]
+        cmd += ["-d", _require_path(desc_file, "Temp description")]
 
         tags = parse_tags(workshop_kv.get("tags", ""))
+        unsafe = [t for t in tags if not argv_safe(t)]
+        if unsafe:
+            print("    Tags not sent (non-ASCII): " + ", ".join(unsafe))
+        tags = [t for t in tags if argv_safe(t)]
         if tags:
             cmd += ["-T", ",".join(tags)]
 
@@ -610,7 +724,7 @@ def build_command(exe: Path, mod_dir: Path, components, options: UploadOptions, 
     if "contents" in components:
         contents = mod_dir / "Contents"
         if contents.is_dir():
-            cmd += ["-c", str(contents)]
+            cmd += ["-c", _require_path(contents, "Contents")]
         note, source = resolve_patch_note(mods, options)
         if note:
             print("    Patch note (%s):" % ("latest ChangeLog entry" if source == "changelog" else "typed"))
@@ -618,11 +732,16 @@ def build_command(exe: Path, mod_dir: Path, components, options: UploadOptions, 
                 print("      | " + line)
             note_file = _write_temp(note + "\n", ".bbcode")
             temp_files.append(note_file)
-            cmd += ["--patchNote", str(note_file)]
+            cmd += ["--patchNote", _require_path(note_file, "Temp patch note")]
+        else:
+            print("    Patch note: none (box empty and no ChangeLog.txt/.md/.bbcode found)")
 
     if "preview" in components:
         preview, source = resolve_preview(mod_dir, mods, options.prefer_ext)
         errors, notes, info = check_preview(preview)
+        safe_preview = argv_path(preview) if not errors else None
+        if not errors and safe_preview is None:
+            errors = ["path has characters SteamUploader can't receive."]
         if errors:
             print("    Preview skipped: " + " ".join(errors))
         else:
@@ -630,7 +749,7 @@ def build_command(exe: Path, mod_dir: Path, components, options: UploadOptions, 
                 preview, source, info["format"], info["width"], info["height"], info["size"] // 1024))
             if notes:
                 print("      In-game uploader would reject: " + "; ".join(notes))
-            cmd += ["-p", str(preview)]
+            cmd += ["-p", safe_preview]
 
     return cmd
 
@@ -649,7 +768,7 @@ def run_direct_upload(mod_dirs: list, uploader_exe: Path | None, dry_run: bool,
         return
 
     print("  Uploading %d mod(s)\n" % len(mod_dirs))
-    ok = fail = 0
+    counts = {"confirmed": 0, "unchecked": 0, "unchanged": 0, "failed": 0, "skipped": 0}
     label = describe_components(components)
 
     for mod_dir in mod_dirs:
@@ -660,46 +779,68 @@ def run_direct_upload(mod_dirs: list, uploader_exe: Path | None, dry_run: bool,
             if dry_run:
                 print("    DRY RUN (" + label + ") - would run:")
                 print("      " + subprocess.list2cmdline(cmd))
-                ok += 1
+                counts["unchecked"] += 1
                 continue
+
+            workshopid = _workshop_id(parse_kv_file(mod_dir / "workshop.txt"))
+            before = fetch_item_details(workshopid) if workshopid else None
 
             print("    Mode: " + label)
             print("    Command: " + subprocess.list2cmdline(cmd))
-            result = subprocess.run(cmd, capture_output=True, text=True, cwd=uploader_exe.parent,
-                                    stdin=subprocess.DEVNULL, creationflags=NO_WINDOW, timeout=60 * 30)
+            result = subprocess.run(cmd, capture_output=True, text=True, errors="replace",
+                                    cwd=uploader_exe.parent, stdin=subprocess.DEVNULL,
+                                    creationflags=NO_WINDOW, timeout=60 * 30)
             out = (result.stdout + result.stderr).strip()
             for line in out.splitlines():
                 print("      " + line)
-            if result.returncode != 0:
-                print("    FAILED (exit %d)" % result.returncode)
-                fail += 1
+            if result.returncode != 0 or _SU_FAILURE.search(out):
+                print("    FAILED" + (" (exit %d)" % result.returncode if result.returncode else
+                                      ": SteamUploader reported an error above"))
+                counts["failed"] += 1
                 continue
 
-            print("    OK")
-            ok += 1
             if "--new" in cmd:
                 match = NEW_ITEM_ID_RE.search(out)
                 if match:
                     write_workshop_id(mod_dir / "workshop.txt", match.group(1))
-                    print("    New Workshop ID " + match.group(1) + " saved to workshop.txt")
+                    print("    OK: new item created, Workshop ID " + match.group(1) + " saved to workshop.txt")
+                    counts["confirmed"] += 1
                 else:
-                    print("    WARNING: new Workshop ID not found in the output. Set id= in "
-                          "workshop.txt by hand, or the next upload creates a duplicate item.")
+                    print("    NOT confirmed: no new Workshop ID in the output. Check your Workshop items "
+                          "before retrying, or the next upload creates a duplicate.")
+                    counts["unchanged"] += 1
+                continue
+
+            if _SU_SUCCESS.search(out):
+                status, message = "confirmed", "confirmed by SteamUploader"
+            else:
+                print("    Checking Steam...")
+                status, message = confirm_update(workshopid, before)
+            print("    " + ("OK: " if status != "unchanged" else "") + message)
+            counts[status] += 1
+        except UploadSkipped as e:
+            print("    SKIPPED: " + str(e))
+            counts["skipped"] += 1
         except subprocess.TimeoutExpired:
             print("    FAILED: SteamUploader timed out after 30 minutes")
-            fail += 1
+            counts["failed"] += 1
         except Exception as e:
             print("    ERROR: " + str(e))
-            fail += 1
+            counts["failed"] += 1
         finally:
             for tmp in temp_files:
                 tmp.unlink(missing_ok=True)
             print()
 
     print("-" * 50)
-    print("  OK     : " + str(ok))
-    if fail:
-        print("  FAILED : " + str(fail))
+    if dry_run:
+        print("  Dry run   : " + str(counts["unchecked"]))
+    else:
+        print("  Confirmed     : " + str(counts["confirmed"]))
+        for key, name in (("unchecked", "Not checkable"), ("unchanged", "NOT confirmed"),
+                          ("skipped", "Skipped"), ("failed", "FAILED")):
+            if counts[key]:
+                print("  %-14s: %d" % (name, counts[key]))
     print()
 
 

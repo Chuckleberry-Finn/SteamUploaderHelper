@@ -61,6 +61,10 @@ The built exe lands in the project root, so it shares the same `config.json` and
 
 **Preview is GIF / not 256 or 512 square:** That's fine for Steam (up to 1 MiB, PNG/JPG/GIF). The in-game uploader is stricter (PNG only, 256/512 square, `preview.png`), which is why the helper just notes it in the log.
 
+**"NOT confirmed" after an upload:** SteamUploader exits before Steam answers, so the helper checks Steam's public item details for a newer update time. "NOT confirmed" means Steam's time didn't change within 45 seconds; check the item's Change Notes page. Hidden and friends-only items can't be checked.
+
+**Title or tags "not sent":** SteamUploader reads its command line in Windows' legacy code page, so non-ASCII text (e.g. `™`) would reach Steam garbled. The helper leaves those off; descriptions and patch notes are sent as files and keep every character.
+
 **Upload fails to initialise Steam:** Steam must be running, and `steamUploader/` must contain `steam_appid.txt`. The helper runs SteamUploader from its own folder.
 
 ---

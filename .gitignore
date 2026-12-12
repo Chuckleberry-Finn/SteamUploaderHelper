@@ -1,0 +1,22 @@
+# Local settings (machine paths, theme)
+config.json
+
+# Third-party SteamUploader binaries (download separately, see readme)
+steamUploader/
+
+# Build output (the exe is published via GitHub Releases)
+*.exe
+build/
+dist/
+*.spec
+
+# Python
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+
+# IDE
+.idea/
+*.iml
+.vscode/

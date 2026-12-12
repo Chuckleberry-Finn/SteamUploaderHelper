@@ -1,44 +1,37 @@
-# regex_tool.py — batch find & replace and file rename logic. No tkinter.
-
+import difflib
 import fnmatch
 import os
 import re
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
 
+_CI = os.name == "nt"
 
-# ═══════════════════════════════════════════════════════════════════════════════
-#  State
-# ═══════════════════════════════════════════════════════════════════════════════
 
 @dataclass
 class RegexState:
-    folders:          list = field(default_factory=list)
-    file_patterns:    list = field(default_factory=list)
-    recursive:        bool = True
+    folders: list = field(default_factory=list)
+    file_patterns: list = field(default_factory=list)
+    recursive: bool = True
     exclude_patterns: list = field(default_factory=list)
 
-
-# ═══════════════════════════════════════════════════════════════════════════════
-#  Result types
-# ═══════════════════════════════════════════════════════════════════════════════
 
 @dataclass
 class ContentMatch:
     filepath: str
-    line_no:  int
+    line_no: int
     original: str
     proposed: str
 
 
 @dataclass
 class RenamePreview:
-    folder:   str
+    folder: str
     original: str
     proposed: str
-    error:    str = ""
+    error: str = ""
+    include: bool = True
 
     @property
     def changed(self) -> bool:
@@ -53,56 +46,41 @@ class RenamePreview:
         return os.path.join(self.folder, self.proposed)
 
 
-# ═══════════════════════════════════════════════════════════════════════════════
-#  Folder exclusion engine
-# ═══════════════════════════════════════════════════════════════════════════════
-
-_CI = os.name == "nt"
-
+# --- Folder exclusion ---------------------------------------------------------
 
 def _norm_pat(p: str) -> str:
     return p.replace("\\", "/").strip("/")
 
 
 def compile_exclusions(patterns: list) -> list:
-    """Pre-split each raw pattern once, instead of per-directory in the walk."""
     compiled = []
     for raw in patterns:
         pat = raw.strip()
         if not pat or pat.startswith("#"):
             continue
-        anchored  = pat.startswith("/")
-        norm      = _norm_pat(pat)
+        norm = _norm_pat(pat)
         pat_parts = tuple((p.lower() if _CI else p) for p in norm.split("/") if p)
         if pat_parts:
-            compiled.append((anchored, "/" in norm, pat_parts))
+            compiled.append((pat.startswith("/"), "/" in norm, pat_parts))
     return compiled
 
 
 def is_dir_excluded(rel_parts: tuple, compiled: list) -> bool:
     for anchored, has_slash, pat_parts in compiled:
         n = len(pat_parts)
-        if anchored or has_slash:
-            if anchored:
-                if len(rel_parts) == n and all(
-                    fnmatch.fnmatch(rel_parts[i], pat_parts[i]) for i in range(n)
-                ):
+        if anchored:
+            if len(rel_parts) == n and all(fnmatch.fnmatch(rel_parts[i], pat_parts[i]) for i in range(n)):
+                return True
+        elif has_slash:
+            for off in range(len(rel_parts) - n + 1):
+                if all(fnmatch.fnmatch(rel_parts[off + i], pat_parts[i]) for i in range(n)):
                     return True
-            else:
-                for off in range(len(rel_parts) - n + 1):
-                    if all(
-                        fnmatch.fnmatch(rel_parts[off + i], pat_parts[i])
-                        for i in range(n)
-                    ):
-                        return True
         elif any(fnmatch.fnmatch(part, pat_parts[0]) for part in rel_parts):
             return True
     return False
 
 
-# ═══════════════════════════════════════════════════════════════════════════════
-#  File collection
-# ═══════════════════════════════════════════════════════════════════════════════
+# --- File collection ----------------------------------------------------------
 
 def matches_file_patterns(name: str, patterns: list) -> bool:
     if not patterns:
@@ -113,56 +91,64 @@ def matches_file_patterns(name: str, patterns: list) -> bool:
 
 def collect_files(state: RegexState) -> list:
     compiled = compile_exclusions(state.exclude_patterns)
-    results  = []
+    results = []
     for folder in state.folders:
         root = Path(folder)
         if state.recursive:
             for dirpath, dirnames, filenames in os.walk(root):
-                dp  = Path(dirpath)
+                dp = Path(dirpath)
                 rel = dp.relative_to(root).parts
-                dirnames[:] = [
-                    d for d in dirnames
-                    if not is_dir_excluded(
-                        rel + ((d.lower() if _CI else d),), compiled)
-                ]
-                for fname in filenames:
-                    if matches_file_patterns(fname, state.file_patterns):
-                        results.append(dp / fname)
+                dirnames[:] = [d for d in dirnames
+                               if not is_dir_excluded(rel + ((d.lower() if _CI else d),), compiled)]
+                results += [dp / f for f in filenames if matches_file_patterns(f, state.file_patterns)]
         else:
-            for fp in root.iterdir():
-                if fp.is_file() and matches_file_patterns(fp.name, state.file_patterns):
-                    results.append(fp)
+            results += [fp for fp in root.iterdir()
+                        if fp.is_file() and matches_file_patterns(fp.name, state.file_patterns)]
     return sorted(set(results))
 
 
-def safe_read(path: Path) -> Optional[str]:
+def safe_read(path: Path) -> tuple:
+    """(text, encoding) with original line endings kept, or (None, None)."""
     for enc in ("utf-8", "utf-8-sig", "latin-1"):
         try:
-            return path.read_text(encoding=enc)
-        except (UnicodeDecodeError, PermissionError):
+            with path.open(encoding=enc, newline="") as f:
+                text = f.read()
+            if enc == "utf-8" and text.startswith("\ufeff"):
+                return text[1:], "utf-8-sig"
+            return text, enc
+        except UnicodeDecodeError:
             continue
-    return None
+        except OSError:
+            return None, None
+    return None, None
 
 
-# ═══════════════════════════════════════════════════════════════════════════════
-#  Regex helpers
-# ═══════════════════════════════════════════════════════════════════════════════
+def safe_write(path: Path, text: str, encoding: str) -> None:
+    with path.open("w", encoding=encoding, newline="") as f:
+        f.write(text)
 
-def expand_repl(repl: str) -> str:
-    # Normalise editor-style replacement syntax ($1, ${name}) to re.sub's \1, \g<name>
+
+# --- Regex helpers ------------------------------------------------------------
+
+def expand_repl(repl: str):
+    """Editor-style replacement ($1, ${name}, \\n) to re.sub syntax."""
     repl = repl.replace("\\n", "\n").replace("\\t", "\t").replace("\\r", "\r")
     repl = re.sub(r"\$\{([^}]+)\}", r"\\g<\1>", repl)
-    repl = re.sub(r"\$(\d+)", r"\\\1", repl)
-    return repl
+    return re.sub(r"\$(\d+)", r"\\\1", repl)
 
 
-def build_flags(ignorecase: bool = False,
-                multiline:  bool = False,
-                dotall:     bool = False) -> int:
+def literal_repl(repl: str):
+    return lambda _m: repl
+
+
+def build_flags(ignorecase: bool = False, multiline: bool = False, dotall: bool = False) -> int:
     f = 0
-    if ignorecase: f |= re.IGNORECASE
-    if multiline:  f |= re.MULTILINE
-    if dotall:     f |= re.DOTALL
+    if ignorecase:
+        f |= re.IGNORECASE
+    if multiline:
+        f |= re.MULTILINE
+    if dotall:
+        f |= re.DOTALL
     return f
 
 
@@ -185,34 +171,39 @@ def parse_file_filter(raw: str) -> list:
     return patterns
 
 
-# ═══════════════════════════════════════════════════════════════════════════════
-#  Content find & replace
-# ═══════════════════════════════════════════════════════════════════════════════
+# --- Content find & replace ---------------------------------------------------
 
-def scan_content(state: RegexState, rx, replacement: str) -> list:
+def _changed_lines(filepath: str, old: str, new: str) -> list:
+    a, b = old.splitlines(), new.splitlines()
+    out = []
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        if tag == "equal":
+            continue
+        for k in range(max(i2 - i1, j2 - j1)):
+            orig = a[i1 + k] if i1 + k < i2 else ""
+            prop = b[j1 + k] if j1 + k < j2 else ""
+            out.append(ContentMatch(filepath, min(i1 + k, max(i2 - 1, i1)) + 1, orig, prop))
+    return out
+
+
+def scan_content(state: RegexState, rx, replacement) -> list:
+    """Changed lines per file, computed with the same whole-file substitution apply uses."""
     matches = []
     for fp in collect_files(state):
-        text = safe_read(fp)
-        if text is None:
+        text, _ = safe_read(fp)
+        if text is None or not rx.search(text):
             continue
-        for i, line in enumerate(text.splitlines(), 1):
-            if rx.search(line):
-                matches.append(ContentMatch(
-                    filepath=str(fp),
-                    line_no=i,
-                    original=line,
-                    proposed=rx.sub(replacement, line),
-                ))
+        new_text = rx.sub(replacement, text)
+        if new_text != text:
+            matches += _changed_lines(str(fp), text, new_text)
     return matches
 
 
-def apply_content(state: RegexState, rx, replacement: str,
-                  backup: bool = False) -> tuple:
+def apply_content(files: list, rx, replacement, backup: bool = False) -> tuple:
     changed_paths = []
     skipped = errors = 0
-
-    for fp in collect_files(state):
-        text = safe_read(fp)
+    for fp in map(Path, files):
+        text, enc = safe_read(fp)
         if text is None:
             skipped += 1
             continue
@@ -222,23 +213,18 @@ def apply_content(state: RegexState, rx, replacement: str,
         try:
             if backup:
                 shutil.copy2(fp, str(fp) + ".bak")
-            fp.write_text(new_text, encoding="utf-8")
+            safe_write(fp, new_text, enc)
             changed_paths.append(str(fp))
         except OSError:
             errors += 1
-
     return changed_paths, skipped, errors
 
 
-# ═══════════════════════════════════════════════════════════════════════════════
-#  File rename
-# ═══════════════════════════════════════════════════════════════════════════════
+# --- File rename --------------------------------------------------------------
 
-def scan_renames(state: RegexState, rx, replacement: str,
-                 scope: str) -> list:
+def scan_renames(state: RegexState, rx, replacement, scope: str) -> list:
     previews = []
-    for fp in collect_files(state):
-        p = Path(fp)
+    for p in collect_files(state):
         if scope == "stem":
             new_name = rx.sub(replacement, p.stem) + p.suffix
         elif scope == "ext":
@@ -246,8 +232,7 @@ def scan_renames(state: RegexState, rx, replacement: str,
             new_name = p.stem + "." + rx.sub(replacement, suf) if suf else p.name
         else:
             new_name = rx.sub(replacement, p.name)
-        previews.append(RenamePreview(folder=str(p.parent),
-                                      original=p.name, proposed=new_name))
+        previews.append(RenamePreview(folder=str(p.parent), original=p.name, proposed=new_name))
 
     seen: dict = {}
     for i, pv in enumerate(previews):
@@ -259,20 +244,18 @@ def scan_renames(state: RegexState, rx, replacement: str,
             previews[seen[key]].error = "conflict"
         else:
             seen[key] = i
-
     return previews
 
 
 def apply_renames(previews: list, backup: bool = False) -> tuple:
     renamed_paths = []
     errors = 0
-
     for pv in previews:
-        if not pv.changed or pv.error:
+        if not pv.changed or pv.error or not pv.include:
             continue
         try:
             src, dst = Path(pv.path_original), Path(pv.path_proposed)
-            if dst.exists():
+            if dst.exists() and not (_CI and src.name.lower() == dst.name.lower()):
                 raise FileExistsError("Target already exists: " + dst.name)
             if backup:
                 shutil.copy2(src, str(src) + ".bak")
@@ -281,5 +264,4 @@ def apply_renames(previews: list, backup: bool = False) -> tuple:
         except OSError as e:
             pv.error = str(e)
             errors += 1
-
     return renamed_paths, errors

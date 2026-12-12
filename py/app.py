@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
-# app.py — PZ SteamUploader Helper GUI entry point.
-
-# ── Startup check ──────────────────────────────────────────────────────────────
 import sys
+
 
 def _check_environment():
     errors = []
-    if sys.version_info < (3, 8):
+    if sys.version_info < (3, 10):
         errors.append(
-            "Python 3.8+ is required — you are running " + sys.version.split()[0] + ".\n"
+            "Python 3.10+ is required — you are running " + sys.version.split()[0] + ".\n"
             "Download a newer version from https://python.org/downloads/"
         )
     try:
@@ -38,8 +36,7 @@ def _check_environment():
 
 _check_environment()
 
-# ── Imports ────────────────────────────────────────────────────────────────────
-import io, os, re as import_re, threading, math
+import io, os, queue, re as import_re, threading, math
 import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import ttk, filedialog, messagebox, colorchooser
@@ -51,9 +48,7 @@ import regex_tool as rt
 import uploader   as up
 
 
-# ═══════════════════════════════════════════════════════════════════════════════
-#  Palette & font
-# ═══════════════════════════════════════════════════════════════════════════════
+# --- Palette & font ----------------------------------------------
 
 BG        = "#3c3c3c"
 PANEL     = "#505456"
@@ -89,13 +84,8 @@ def _resolve_mono() -> str:
     return "Courier New"
 
 
-# ═══════════════════════════════════════════════════════════════════════════════
-#  GUI-layer mod row  (wraps uploader.ModInfo with checkbox state)
-# ═══════════════════════════════════════════════════════════════════════════════
-
 @dataclass
 class ModRow:
-    # Pairs a pure ModInfo with the GUI selection state.
     info:     up.ModInfo
     var:      tk.BooleanVar
     affected: bool = False
@@ -113,31 +103,17 @@ class ModRow:
         return self.info.matches(pattern, field)
 
 
-# ═══════════════════════════════════════════════════════════════════════════════
-#  Stdout redirector  (pipes upload print() output into the log widget)
-# ═══════════════════════════════════════════════════════════════════════════════
-
 class _TextRedirector(io.TextIOBase):
-    def __init__(self, widget: tk.Text):
-        self._w = widget
+    def __init__(self, app):
+        self._app = app
 
     def write(self, s: str) -> int:
-        self._w.after(0, self._append, s)
+        self._app._ui(lambda: self._app._append_log(s))
         return len(s)
-
-    def _append(self, s: str):
-        self._w.configure(state="normal")
-        self._w.insert(tk.END, s)
-        self._w.see(tk.END)
-        self._w.configure(state="disabled")
 
     def flush(self):
         pass
 
-
-# ═══════════════════════════════════════════════════════════════════════════════
-#  Scrollable checkbox list  (upload tab)
-# ═══════════════════════════════════════════════════════════════════════════════
 
 class _CheckList(tk.Frame):
 
@@ -175,10 +151,12 @@ class _CheckList(tk.Frame):
         self._canvas.yview_moveto(0)
 
     def add_row(self, var: tk.BooleanVar, label: str,
-                sub: str = "", badge: str = "", badge_colour: str = FG_DIM):
+                sub: str = "", badge: str = "", badge_colour: str = FG_DIM,
+                legacy: str = "", command=None):
         row = tk.Frame(self._inner, bg=PANEL)
         row.pack(fill="x", padx=6, pady=2)
-        ttk.Checkbutton(row, variable=var, style="Panel.TCheckbutton").pack(side="left")
+        ttk.Checkbutton(row, variable=var, style="Panel.TCheckbutton",
+                        command=command).pack(side="left")
         if badge:
             tk.Label(row, text=badge, width=2, bg=PANEL,
                      fg=badge_colour, font=("Segoe UI", 9)).pack(side="right", padx=(4, 0))
@@ -188,12 +166,101 @@ class _CheckList(tk.Frame):
                  font=("Segoe UI", 9, "bold")).pack(anchor="w")
         if sub:
             tk.Label(col, text=sub, bg=PANEL, fg=FG_DIM,
-                     font=("Segoe UI", 8)).pack(anchor="w")
+                     font=("Segoe UI", 8), justify="left").pack(anchor="w")
+        if legacy:
+            tk.Label(col, text=legacy, bg=PANEL, fg=FG_DIM,
+                     font=("Segoe UI", 7), justify="left").pack(anchor="w", padx=(10, 0))
 
 
-# ═══════════════════════════════════════════════════════════════════════════════
-#  Settings dialog
-# ═══════════════════════════════════════════════════════════════════════════════
+def mod_row_labels(info: up.ModInfo) -> tuple:
+    """(sub, legacy) lines for a mod row: B42 IDs first, differing B41 IDs smaller underneath."""
+    if info.b42_ids:
+        sub = "\n".join("Mod ID: " + i for i in info.b42_ids)
+    elif info.b41_ids:
+        sub = "Mod ID: (no B42 mod.info)"
+    else:
+        sub = "Mod ID: (none)"
+    legacy = "\n".join("Mod ID (B41): " + i for i in info.b41_ids)
+    return sub, legacy
+
+
+class ModPickerDialog(tk.Toplevel):
+
+    def __init__(self, parent, rows: list, on_pick):
+        super().__init__(parent)
+        self.title("Pick mods for Regex")
+        self.configure(bg=BG)
+        self.geometry("460x560")
+        self.transient(parent)
+        self.grab_set()
+        self._rows = rows
+        self._on_pick = on_pick
+        self._vars = {str(r.path): tk.BooleanVar(value=False) for r in rows}
+        self._build()
+
+    def _build(self):
+        P = 8
+        self._filter = tk.StringVar()
+        self._filter.trace_add("write", lambda *_: self._render())
+        ttk.Entry(self, textvariable=self._filter).pack(fill="x", padx=P, pady=(P, 4))
+
+        ctrl = tk.Frame(self, bg=BG)
+        ctrl.pack(fill="x", padx=P, pady=(0, P))
+        ttk.Button(ctrl, text="All shown", command=lambda: self._set_shown(True)).pack(side="left")
+        ttk.Button(ctrl, text="None", command=lambda: self._set_all(False)).pack(side="left", padx=4)
+        ttk.Button(ctrl, text="Upload selection",
+                   command=self._from_upload).pack(side="left")
+
+        outer = tk.Frame(self, bg=BORDER, padx=1, pady=1)
+        outer.pack(fill="both", expand=True, padx=P)
+        self._list = _CheckList(outer)
+        self._list.pack(fill="both", expand=True)
+
+        bar = tk.Frame(self, bg=BG)
+        bar.pack(fill="x", padx=P, pady=P)
+        self._count = tk.StringVar()
+        tk.Label(bar, textvariable=self._count, bg=BG, fg=FG_DIM,
+                 font=("Segoe UI", 9)).pack(side="left")
+        ttk.Button(bar, text="Cancel", command=self.destroy).pack(side="right")
+        ttk.Button(bar, text="Add to Folders", style="Accent.TButton",
+                   command=self._done).pack(side="right", padx=(0, 6))
+        self._render()
+
+    def _shown(self):
+        pattern = self._filter.get()
+        return [r for r in self._rows if r.matches(pattern, "name") or r.matches(pattern, "modid")]
+
+    def _render(self):
+        self._list.clear()
+        for r in self._shown():
+            sub, legacy = mod_row_labels(r.info)
+            self._list.add_row(self._vars[str(r.path)], r.title or r.name, sub,
+                               legacy=legacy, command=self._update_count)
+        self._update_count()
+
+    def _update_count(self):
+        self._count.set("%d selected" % sum(v.get() for v in self._vars.values()))
+
+    def _set_shown(self, value: bool):
+        for r in self._shown():
+            self._vars[str(r.path)].set(value)
+        self._update_count()
+
+    def _set_all(self, value: bool):
+        for v in self._vars.values():
+            v.set(value)
+        self._update_count()
+
+    def _from_upload(self):
+        for r in self._rows:
+            self._vars[str(r.path)].set(r.var.get())
+        self._update_count()
+
+    def _done(self):
+        picked = [str(r.path) for r in self._rows if self._vars[str(r.path)].get()]
+        self.destroy()
+        self._on_pick(picked)
+
 
 class SettingsDialog(tk.Toplevel):
 
@@ -246,9 +313,7 @@ class SettingsDialog(tk.Toplevel):
         self.destroy()
 
 
-# ═══════════════════════════════════════════════════════════════════════════════
-#  Main application
-# ═══════════════════════════════════════════════════════════════════════════════
+# --- Main application --------------------------------------------
 
 class App(tk.Tk):
 
@@ -262,26 +327,48 @@ class App(tk.Tk):
         self.minsize(900, 600)
         self.configure(bg=BG)
 
-        # ── Shared state ──────────────────────────────────────────────────────
-        self.rstate        = rt.RegexState()    # all regex inputs
+        self.rstate        = rt.RegexState()
         self._config: dict = {}
         self._settings:dict= {}
-        self._rows:   list = []                 # list[ModRow]
+        self._rows:   list = []
         self._busy:   bool = False
-        self._affected_dirs: set = set()        # bridge: dirs touched by regex
+        self._affected_dirs: set = set()
 
         self._rename_previews: list = []
+        self._replace_matches: list = []
+        self._replace_excluded: set = set()
+        self._replace_preview_key = None
+        self._ui_queue = queue.Queue()
 
         self._load_theme_overrides()
         self._apply_theme()
         self._build_ui()
         self._load_config_silent()
         self._refresh_mods()
+        self.after(50, self._drain_ui)
+
+    def _ui(self, fn):
+        """Queue a callable for the Tk thread; worker threads must not touch widgets directly."""
+        self._ui_queue.put(fn)
+
+    def _drain_ui(self):
+        try:
+            while True:
+                self._ui_queue.get_nowait()()
+        except queue.Empty:
+            pass
+        self.after(50, self._drain_ui)
+
+    def _append_log(self, s: str):
+        self._upload_log.configure(state="normal")
+        self._upload_log.insert(tk.END, s)
+        self._upload_log.see(tk.END)
+        self._upload_log.configure(state="disabled")
 
     def _mono(self, size: int = 9) -> tuple:
         return (self._mono_family, size)
 
-    # ── Theme ──────────────────────────────────────────────────────────────────
+    # --- Theme -------------------------------------------------------
 
     def _apply_theme(self):
         s = ttk.Style(self)
@@ -338,6 +425,10 @@ class App(tk.Tk):
 
         s.configure("TCheckbutton", background=BG, foreground=FG)
         s.configure("TRadiobutton", background=BG, foreground=FG)
+        for style in ("TCheckbutton", "TRadiobutton"):
+            s.map(style,
+                background=[("active", PANEL)],
+                foreground=[("disabled", FG_DIM), ("active", FG)])
         s.configure("Panel.TCheckbutton", background=PANEL, foreground=FG)
         s.map("Panel.TCheckbutton",
             background=[("active", PANEL)])
@@ -358,7 +449,7 @@ class App(tk.Tk):
             background=BORDER, foreground=FG_DIM, borderwidth=0, relief="flat")
         s.map("Treeview", background=[("selected", SELECT_BG)])
 
-    # ── Top-level layout ───────────────────────────────────────────────────────
+    # --- Top-level layout --------------------------------------------
 
     def _load_theme_overrides(self):
         global BG, PANEL, BORDER, ACCENT, ACCENT2, SUCCESS, WARN, DANGER, FG, FG_DIM
@@ -435,7 +526,7 @@ class App(tk.Tk):
         self._rebuild_live()
         self.status_var.set("Theme reset to default.")
 
-    # ── Live rebuild (re-applies the palette to every widget) ──────────────────
+    # --- Live rebuild ------------------------------------------------
 
     def _capture_ui_state(self) -> dict:
         return {
@@ -461,6 +552,9 @@ class App(tk.Tk):
             "include_desc_tags": self._include_desc_tags.get(),
             "include_preview":   self._include_preview.get(),
             "dry_run":     self._dry_run_var.get(),
+            "prefer_preview": self._prefer_preview.get(),
+            "prefer_ext":  self._prefer_ext.get(),
+            "patch_note":  self._patch_note_var.get(),
             "selected_mods": {str(r.info.path) for r in self._rows if r.var.get()},
         }
 
@@ -486,6 +580,9 @@ class App(tk.Tk):
         self._include_desc_tags.set(state["include_desc_tags"])
         self._include_preview.set(state["include_preview"])
         self._dry_run_var.set(state["dry_run"])
+        self._prefer_preview.set(state["prefer_preview"])
+        self._prefer_ext.set(state["prefer_ext"])
+        self._patch_note_var.set(state["patch_note"])
 
         for folder in self.rstate.folders:
             self.folder_list.insert("end", folder)
@@ -496,6 +593,10 @@ class App(tk.Tk):
             if str(row.info.path) in state["selected_mods"]:
                 row.var.set(True)
         self._rebuild_mod_list()
+        if self._replace_matches:
+            self._render_replace_tree()
+        if self._rename_previews:
+            self._populate_rename_tree(self._rename_previews)
 
         self._nb.select(state["outer_tab"])
         self._inner_nb.select(state["inner_tab"])
@@ -536,14 +637,11 @@ class App(tk.Tk):
                  fg=FG_DIM, font=("Segoe UI", 9),
                  anchor="w", padx=12).pack(fill="x")
 
-    # ══════════════════════════════════════════════════════════════════════════
-    #  REGEX TAB
-    # ══════════════════════════════════════════════════════════════════════════
+    # --- REGEX TAB ---------------------------------------------------
 
     def _build_regex_tab(self, parent):
         P = self.PAD
 
-        # Sidebar — plain scrollable frame; content fits without scrolling
         sidebar_outer = tk.Frame(parent, bg=BG, width=285)
         sidebar_outer.pack(side="left", fill="y", padx=(P, P))
         sidebar_outer.pack_propagate(False)
@@ -560,23 +658,24 @@ class App(tk.Tk):
         self._build_replace_tab(t1)
         self._build_rename_tab(t2)
 
-    # ── Regex sidebar ──────────────────────────────────────────────────────────
+    # --- Regex sidebar -----------------------------------------------
 
     def _build_regex_sidebar(self, parent):
         P = self.PAD
-        S = 6   # tighter inner spacing
+        S = 6
 
         def sep():
             tk.Frame(parent, bg=BORDER, height=1).pack(fill="x", pady=(S, S + 2))
 
-        # ── Folders ───────────────────────────────────────────────────────────
         row = tk.Frame(parent, bg=BG)
         row.pack(fill="x", pady=(P, S))
         ttk.Label(row, text="FOLDERS", style="Accent.TLabel").pack(side="left")
-        ttk.Button(row, text="Remove", command=self._remove_folders,
+        ttk.Button(row, text="✕", width=3, command=self._remove_folders,
                    style="Danger.TButton").pack(side="right")
-        ttk.Button(row, text="+ Add",
+        ttk.Button(row, text="+ Folder",
                    command=self._add_folders).pack(side="right", padx=(0, 4))
+        ttk.Button(row, text="+ Mods",
+                   command=self._pick_mods).pack(side="right", padx=(0, 4))
 
         lf = tk.Frame(parent, bg=PANEL,
                       highlightbackground=BORDER, highlightthickness=1)
@@ -585,7 +684,7 @@ class App(tk.Tk):
             bg=PANEL, fg=FG, selectbackground=SELECT_BG,
             activestyle="none", borderwidth=0, highlightthickness=0,
             font=("Segoe UI", 9), selectforeground=ACCENT,
-            selectmode="extended", height=4)
+            selectmode="extended", height=6)
         sb = ttk.Scrollbar(lf, orient="vertical", command=self.folder_list.yview)
         self.folder_list.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
@@ -593,7 +692,6 @@ class App(tk.Tk):
 
         sep()
 
-        # ── File filter ───────────────────────────────────────────────────────
         hrow = tk.Frame(parent, bg=BG)
         hrow.pack(fill="x", pady=(0, S))
         ttk.Label(hrow, text="FILE FILTER", style="Accent.TLabel").pack(side="left")
@@ -608,7 +706,6 @@ class App(tk.Tk):
 
         sep()
 
-        # ── Exclude folders ───────────────────────────────────────────────────
         hrow2 = tk.Frame(parent, bg=BG)
         hrow2.pack(fill="x", pady=(0, S))
         ttk.Label(hrow2, text="EXCLUDE FOLDERS", style="Accent.TLabel").pack(side="left")
@@ -641,7 +738,6 @@ class App(tk.Tk):
 
         sep()
 
-        # ── Options ───────────────────────────────────────────────────────────
         ttk.Label(parent, text="OPTIONS", style="Accent.TLabel").pack(
             anchor="w", pady=(0, S))
         self.recursive_var = tk.BooleanVar(value=True)
@@ -653,7 +749,7 @@ class App(tk.Tk):
         ttk.Checkbutton(parent, text="Backup before changes (.bak)",
                         variable=self.backup_var).pack(anchor="w", pady=(S, 0))
 
-    # ── Find & Replace tab ─────────────────────────────────────────────────────
+    # --- Find & Replace tab ------------------------------------------
 
     def _build_replace_tab(self, parent):
         P = self.PAD
@@ -699,6 +795,10 @@ class App(tk.Tk):
         ttk.Button(br, text="Apply Replace",
                    command=self._apply_content_replace,
                    style="Accent.TButton").pack(side="left", padx=(P, 0))
+        ttk.Button(br, text="None", command=lambda: self._toggle_all_replace(False)
+                   ).pack(side="right")
+        ttk.Button(br, text="All", command=lambda: self._toggle_all_replace(True)
+                   ).pack(side="right", padx=(0, 4))
         self.replace_count_lbl = ttk.Label(br, text="", style="Dim.TLabel")
         self.replace_count_lbl.pack(side="left", padx=(12, 0))
 
@@ -706,15 +806,20 @@ class App(tk.Tk):
 
         tf = ttk.Frame(parent)
         tf.pack(fill="both", expand=True, padx=P, pady=P)
-        cols = ("file", "line", "original", "proposed")
+        cols = ("use", "mod", "file", "line", "original", "proposed")
         self.replace_tree = ttk.Treeview(tf, columns=cols,
                                           show="headings", selectmode="browse")
-        for col, w, txt in [("file", 220, "File"), ("line", 50, "Line"),
-                             ("original", 280, "Original"), ("proposed", 280, "Proposed")]:
+        for col, w, txt in [("use", 34, "✓"), ("mod", 140, "Mod"), ("file", 200, "File"),
+                             ("line", 50, "Line"), ("original", 260, "Original"),
+                             ("proposed", 260, "Proposed")]:
             self.replace_tree.heading(col, text=txt)
-            self.replace_tree.column(col, width=w, minwidth=60,
-                                     anchor="e" if col == "line" else "w")
+            self.replace_tree.column(col, width=w, minwidth=34 if col == "use" else 60,
+                                     stretch=col not in ("use", "line"),
+                                     anchor="e" if col == "line" else ("center" if col == "use" else "w"))
         self.replace_tree.tag_configure("changed", foreground=SUCCESS)
+        self.replace_tree.tag_configure("skipped", foreground=FG_DIM)
+        self.replace_tree.bind("<Button-1>", self._on_replace_click)
+        self.replace_tree.bind("<space>", lambda _: self._toggle_replace_row(self.replace_tree.focus()))
         vsb = ttk.Scrollbar(tf, orient="vertical",   command=self.replace_tree.yview)
         hsb = ttk.Scrollbar(tf, orient="horizontal", command=self.replace_tree.xview)
         self.replace_tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
@@ -722,7 +827,7 @@ class App(tk.Tk):
         hsb.pack(side="bottom", fill="x")
         self.replace_tree.pack(fill="both", expand=True)
 
-    # ── File Rename tab ────────────────────────────────────────────────────────
+    # --- File Rename tab ---------------------------------------------
 
     def _build_rename_tab(self, parent):
         P = self.PAD
@@ -764,6 +869,10 @@ class App(tk.Tk):
         ttk.Button(br, text="Apply Renames",
                    command=self._apply_renames,
                    style="Accent.TButton").pack(side="left", padx=(P, 0))
+        ttk.Button(br, text="None", command=lambda: self._toggle_all_renames(False)
+                   ).pack(side="right")
+        ttk.Button(br, text="All", command=lambda: self._toggle_all_renames(True)
+                   ).pack(side="right", padx=(0, 4))
         self.rename_count_lbl = ttk.Label(br, text="", style="Dim.TLabel")
         self.rename_count_lbl.pack(side="left", padx=(12, 0))
 
@@ -771,13 +880,19 @@ class App(tk.Tk):
 
         tf = ttk.Frame(parent)
         tf.pack(fill="both", expand=True, padx=P, pady=P)
-        cols = ("folder", "original", "proposed", "status")
+        cols = ("use", "mod", "folder", "original", "proposed", "status")
         self.rename_tree = ttk.Treeview(tf, columns=cols,
                                          show="headings", selectmode="browse")
-        for col, w, txt in [("folder", 200, "Folder"), ("original", 220, "Original"),
-                             ("proposed", 220, "New Name"), ("status", 110, "Status")]:
+        for col, w, txt in [("use", 34, "✓"), ("mod", 140, "Mod"), ("folder", 180, "Folder"),
+                             ("original", 200, "Original"), ("proposed", 200, "New Name"),
+                             ("status", 100, "Status")]:
             self.rename_tree.heading(col, text=txt)
-            self.rename_tree.column(col, width=w, minwidth=60)
+            self.rename_tree.column(col, width=w, minwidth=34 if col == "use" else 60,
+                                    stretch=col != "use",
+                                    anchor="center" if col == "use" else "w")
+        self.rename_tree.tag_configure("skipped", foreground=FG_DIM)
+        self.rename_tree.bind("<Button-1>", self._on_rename_click)
+        self.rename_tree.bind("<space>", lambda _: self._toggle_rename_row(self.rename_tree.focus()))
         self.rename_tree.tag_configure("changed",   foreground=SUCCESS)
         self.rename_tree.tag_configure("unchanged", foreground=FG_DIM)
         self.rename_tree.tag_configure("conflict",  foreground=WARN)
@@ -789,9 +904,7 @@ class App(tk.Tk):
         hsb.pack(side="bottom", fill="x")
         self.rename_tree.pack(fill="both", expand=True)
 
-    # ══════════════════════════════════════════════════════════════════════════
-    #  UPLOAD TAB
-    # ══════════════════════════════════════════════════════════════════════════
+    # --- UPLOAD TAB --------------------------------------------------
 
     def _build_upload_tab(self, parent):
         P = self.PAD
@@ -808,7 +921,6 @@ class App(tk.Tk):
     def _build_mod_panel(self, parent):
         P = self.PAD
 
-        # Header: title + Refresh + Settings
         hdr = tk.Frame(parent, bg=BG)
         hdr.pack(fill="x", padx=P, pady=(P, P))
         tk.Label(hdr, text="MODS", bg=BG, fg=ACCENT,
@@ -818,13 +930,11 @@ class App(tk.Tk):
         ttk.Button(hdr, text="Refresh",
                    command=self._refresh_mods).pack(side="right", padx=(0, 4))
 
-        # Search entry
         self._filter_var = tk.StringVar()
         self._filter_var.trace_add("write", lambda *_: self._rebuild_mod_list())
         ttk.Entry(parent, textvariable=self._filter_var).pack(
             fill="x", padx=P, pady=(0, 6))
 
-        # Filter controls row: match-on radios  |  select buttons
         ctrl = tk.Frame(parent, bg=BG)
         ctrl.pack(fill="x", padx=P, pady=(0, P))
 
@@ -843,13 +953,11 @@ class App(tk.Tk):
         ttk.Button(ctrl, text="None",
                    command=self._select_no_mods).pack(side="left")
 
-        # Mod list
         list_outer = tk.Frame(parent, bg=BORDER, padx=1, pady=1)
         list_outer.pack(fill="both", expand=True, padx=P, pady=(0, 0))
         self._checklist = _CheckList(list_outer)
         self._checklist.pack(fill="both", expand=True)
 
-        # Footer: legend + count on one line
         footer = tk.Frame(parent, bg=BG)
         footer.pack(fill="x", padx=P, pady=(4, P))
         tk.Label(footer, text="●", bg=BG, fg=WARN,
@@ -886,15 +994,12 @@ class App(tk.Tk):
         bar = tk.Frame(parent, bg=BG)
         bar.pack(fill="x", padx=P * 2, pady=P)
 
-        # Primary action
         ttk.Button(bar, text="Upload Selected",
                    style="Accent.TButton",
                    command=self._run_upload).pack(side="left")
 
-        # Divider
         tk.Frame(bar, bg=BORDER, width=1).pack(side="left", fill="y", padx=(P, P))
 
-        # Upload components — all three checked = a full upload
         self._include_contents  = tk.BooleanVar(value=True)
         self._include_desc_tags = tk.BooleanVar(value=True)
         self._include_preview   = tk.BooleanVar(value=True)
@@ -909,22 +1014,55 @@ class App(tk.Tk):
                         variable=self._include_preview).pack(
             side="left", padx=(6, 0))
 
-        # Divider
         tk.Frame(bar, bg=BORDER, width=1).pack(side="left", fill="y", padx=(P, P))
 
-        # Options
+        opts = up.load_config().get("options", {})
+        self._prefer_preview = tk.BooleanVar(value=opts.get("prefer_preview", False))
+        self._prefer_ext = tk.StringVar(value=opts.get("prefer_ext", "gif"))
+        ttk.Checkbutton(bar, text="Prefer preview as .",
+                        variable=self._prefer_preview,
+                        command=self._persist_upload_options).pack(side="left")
+        ext_entry = ttk.Entry(bar, textvariable=self._prefer_ext, width=5, style="Mono.TEntry")
+        ext_entry.pack(side="left")
+        ext_entry.bind("<FocusOut>", lambda _: self._persist_upload_options())
+
+        tk.Frame(bar, bg=BORDER, width=1).pack(side="left", fill="y", padx=(P, P))
+
         self._dry_run_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(bar, text="Dry run",
                         variable=self._dry_run_var).pack(side="left")
 
-        # Status — right-aligned
         self._upload_status_var = tk.StringVar(value="Ready")
         tk.Label(bar, textvariable=self._upload_status_var,
                  bg=BG, fg=FG_DIM, font=("Segoe UI", 9)).pack(side="right")
 
-    # ══════════════════════════════════════════════════════════════════════════
-    #  Bridge — regex → upload
-    # ══════════════════════════════════════════════════════════════════════════
+        note_row = tk.Frame(parent, bg=BG)
+        note_row.pack(fill="x", padx=P * 2, pady=(0, P))
+        tk.Label(note_row, text="Patch note:", bg=BG, fg=FG_DIM,
+                 font=("Segoe UI", 9)).pack(side="left", padx=(0, 6))
+        self._patch_note_var = tk.StringVar()
+        ttk.Entry(note_row, textvariable=self._patch_note_var).pack(
+            side="left", fill="x", expand=True)
+        tk.Label(note_row, text="(sent with Contents uploads)", bg=BG, fg=FG_DIM,
+                 font=("Segoe UI", 8)).pack(side="left", padx=(6, 0))
+
+    def _persist_upload_options(self):
+        config = up.load_config()
+        config["options"] = {
+            "prefer_preview": self._prefer_preview.get(),
+            "prefer_ext": self._prefer_ext.get().strip().lstrip(".") or "gif",
+        }
+        up.save_config(config)
+        self._config.update(options=config["options"])
+
+    def _upload_options(self) -> up.UploadOptions:
+        ext = self._prefer_ext.get().strip().lstrip(".")
+        return up.UploadOptions(
+            prefer_ext=ext if self._prefer_preview.get() and ext else None,
+            patch_note=self._patch_note_var.get(),
+        )
+
+    # --- Bridge — regex → upload -------------------------------------
 
     def _mark_affected(self, modified_paths: list):
         workshop_dir = self._settings.get("workshop_dir")
@@ -950,9 +1088,7 @@ class App(tk.Tk):
         self._nb.tab(self._upload_tab_idx, text=label)
         self._rebuild_mod_list()
 
-    # ══════════════════════════════════════════════════════════════════════════
-    #  Sidebar actions (regex)
-    # ══════════════════════════════════════════════════════════════════════════
+    # --- Sidebar actions (regex) -------------------------------------
 
     def _add_folders(self):
         added = 0
@@ -967,10 +1103,39 @@ class App(tk.Tk):
                 self.folder_list.insert("end", d)
                 added += 1
 
+    def _pick_mods(self):
+        if not self._rows:
+            messagebox.showwarning("No mods", "Set the Workshop folder in Settings first.")
+            return
+        ModPickerDialog(self, self._rows, self._add_mod_folders)
+
+    def _add_mod_folders(self, paths: list):
+        for d in paths:
+            if d not in self.rstate.folders:
+                self.rstate.folders.append(d)
+                self.folder_list.insert("end", d)
+        self._set_status("%d folder(s) targeted." % len(self.rstate.folders))
+
     def _remove_folders(self):
         for idx in reversed(list(self.folder_list.curselection())):
             self.rstate.folders.pop(idx)
             self.folder_list.delete(idx)
+
+    def _mod_label(self, path: str) -> str:
+        workshop_dir = self._settings.get("workshop_dir")
+        if workshop_dir:
+            try:
+                return Path(path).relative_to(workshop_dir).parts[0]
+            except (ValueError, IndexError):
+                pass
+        return ""
+
+    def _rel_label(self, path: str, base_mod: str) -> str:
+        workshop_dir = self._settings.get("workshop_dir")
+        if base_mod and workshop_dir:
+            return os.path.relpath(path, workshop_dir / base_mod)
+        base = self.rstate.folders[0] if len(self.rstate.folders) == 1 else None
+        return os.path.relpath(path, base) if base else path
 
     def _parse_file_filter(self):
         self.rstate.file_patterns = rt.parse_file_filter(self.ext_var.get())
@@ -994,9 +1159,7 @@ class App(tk.Tk):
         self.rstate.exclude_patterns.pop(idx)
         self.exc_list.delete(idx)
 
-    # ══════════════════════════════════════════════════════════════════════════
-    #  Find & Replace logic
-    # ══════════════════════════════════════════════════════════════════════════
+    # --- Find & Replace logic ----------------------------------------
 
     def _get_rx(self):
         raw = self.find_var.get()
@@ -1006,7 +1169,15 @@ class App(tk.Tk):
                                self.flag_dotall.get())
         return rt.compile_pattern(pat, flags)
 
-    def _preview_content(self):
+    def _get_replacement(self):
+        raw = self.replace_var.get()
+        return rt.literal_repl(raw) if self.flag_literal.get() else rt.expand_repl(raw)
+
+    def _replace_key(self) -> tuple:
+        return (self.find_var.get(), self.replace_var.get(), self.flag_ignorecase.get(),
+                self.flag_multiline.get(), self.flag_dotall.get(), self.flag_literal.get())
+
+    def _preview_content(self, keep_exclusions: bool = False):
         self._parse_file_filter()
         if not self.find_var.get():
             messagebox.showwarning("No pattern", "Enter a regex pattern to search for.")
@@ -1019,66 +1190,126 @@ class App(tk.Tk):
             messagebox.showerror("Regex error", "Invalid pattern:\n" + err)
             return
 
+        if not keep_exclusions:
+            self._replace_excluded = set()
+            self._set_status("Scanning...")
         self.replace_tree.delete(*self.replace_tree.get_children())
         self.replace_count_lbl.config(text="")
-        self._set_status("Scanning...")
-        expanded = rt.expand_repl(self.replace_var.get())
+        key = self._replace_key()
+        replacement = self._get_replacement()
 
         def worker():
-            matches = rt.scan_content(self.rstate, rx, expanded)
-            self.after(0, lambda: self._populate_replace_tree(matches))
+            matches = rt.scan_content(self.rstate, rx, replacement)
+            self._ui(lambda: self._populate_replace_tree(matches, key, quiet=keep_exclusions))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _populate_replace_tree(self, matches: list):
-        self.replace_tree.delete(*self.replace_tree.get_children())
-        base = self.rstate.folders[0] if len(self.rstate.folders) == 1 else None
-        for m in matches:
-            rel = os.path.relpath(m.filepath, base) if base else m.filepath
-            tag = "changed" if m.original != m.proposed else ""
-            self.replace_tree.insert("", "end",
-                values=(rel, m.line_no, m.original.strip(), m.proposed.strip()),
-                tags=(tag,))
-        n = len(matches)
-        self.replace_count_lbl.config(text="%d match%s found" % (n, "es" if n != 1 else ""))
-        self._set_status("Preview — %d match(es)." % n)
+    def _populate_replace_tree(self, matches: list, key=None, quiet: bool = False):
+        self._replace_matches = matches
+        if key is not None:
+            self._replace_preview_key = key
+        self._render_replace_tree()
+        if not quiet:
+            self._set_status("Preview ready. Click ✓ to skip a file, or the Mod cell to skip that whole mod.")
+
+    def _render_replace_tree(self):
+        tree = self.replace_tree
+        tree.delete(*tree.get_children())
+        for i, m in enumerate(self._replace_matches):
+            mod = self._mod_label(m.filepath)
+            use = m.filepath not in self._replace_excluded
+            tree.insert("", "end", iid=str(i),
+                        values=("☑" if use else "☐", mod, self._rel_label(m.filepath, mod),
+                                m.line_no, m.original.strip(), m.proposed.strip()),
+                        tags=("changed" if use else "skipped",))
+        self._update_replace_count()
+
+    def _replace_files(self) -> list:
+        return list(dict.fromkeys(m.filepath for m in self._replace_matches))
+
+    def _update_replace_count(self):
+        files = self._replace_files()
+        used = [f for f in files if f not in self._replace_excluded]
+        mods = {self._mod_label(f) for f in used}
+        n = len(self._replace_matches)
+        self.replace_count_lbl.config(
+            text="%d line%s in %d file%s  •  %d file%s in %d mod%s selected" % (
+                n, "" if n == 1 else "s", len(files), "" if len(files) == 1 else "s",
+                len(used), "" if len(used) == 1 else "s", len(mods), "" if len(mods) == 1 else "s"))
+
+    def _on_replace_click(self, event):
+        tree = self.replace_tree
+        if tree.identify_region(event.x, event.y) != "cell":
+            return
+        row = tree.identify_row(event.y)
+        col = tree.identify_column(event.x)
+        if not row:
+            return
+        if col == "#1":
+            self._toggle_replace_row(row)
+        elif col == "#2":
+            self._toggle_replace_mod(row)
+
+    def _toggle_replace_row(self, iid):
+        if not iid:
+            return
+        path = self._replace_matches[int(iid)].filepath
+        self._replace_excluded ^= {path}
+        self._render_replace_tree()
+        self.replace_tree.see(iid)
+
+    def _toggle_replace_mod(self, iid):
+        mod = self._mod_label(self._replace_matches[int(iid)].filepath)
+        files = {f for f in self._replace_files() if self._mod_label(f) == mod}
+        if files - self._replace_excluded:
+            self._replace_excluded |= files
+        else:
+            self._replace_excluded -= files
+        self._render_replace_tree()
+        self.replace_tree.see(iid)
+
+    def _toggle_all_replace(self, include: bool):
+        self._replace_excluded = set() if include else set(self._replace_files())
+        self._render_replace_tree()
 
     def _apply_content_replace(self):
-        self._parse_file_filter()
-        if not self.find_var.get():
-            messagebox.showwarning("No pattern", "Enter a regex pattern.")
+        if not self._replace_matches:
+            messagebox.showwarning("No preview", "Run Preview Matches first.")
             return
-        if not self.rstate.folders:
-            messagebox.showwarning("No folders", "Add at least one folder first.")
+        if self._replace_preview_key != self._replace_key():
+            messagebox.showwarning("Preview out of date",
+                "The pattern or flags changed since the last preview. Preview again first.")
             return
         rx, err = self._get_rx()
         if err:
             messagebox.showerror("Regex error", "Invalid pattern:\n" + err)
             return
+        files = [f for f in self._replace_files() if f not in self._replace_excluded]
+        if not files:
+            messagebox.showinfo("Nothing selected", "Every file is unticked.")
+            return
+        mods = {self._mod_label(f) for f in files}
         if not messagebox.askyesno("Confirm",
-                "Apply replacement to all matching files?\n"
-                "This cannot be undone (unless backup is enabled)."):
+                "Apply replacement to %d file(s) in %d mod(s)?\n"
+                "This cannot be undone (unless backup is enabled)." % (len(files), len(mods))):
             return
 
         self._set_status("Applying...")
-        expanded = rt.expand_repl(self.replace_var.get())
-        backup   = self.backup_var.get()
+        replacement = self._get_replacement()
+        backup = self.backup_var.get()
 
         def worker():
-            changed_paths, skipped, errors = rt.apply_content(
-                self.rstate, rx, expanded, backup)
+            changed_paths, skipped, errors = rt.apply_content(files, rx, replacement, backup)
             msg = "Done. %d changed, %d skipped, %d errors." % (
                 len(changed_paths), skipped, errors)
-            self.after(0, lambda: self._set_status(msg))
+            self._ui(lambda: self._set_status(msg))
             if changed_paths:
-                self.after(0, lambda p=changed_paths: self._mark_affected(p))
-            self.after(0, self._preview_content)
+                self._ui(lambda p=changed_paths: self._mark_affected(p))
+            self._ui(lambda: self._preview_content(keep_exclusions=True))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    # ══════════════════════════════════════════════════════════════════════════
-    #  Rename logic
-    # ══════════════════════════════════════════════════════════════════════════
+    # --- Rename logic ------------------------------------------------
 
     def _preview_renames(self):
         self._parse_file_filter()
@@ -1101,30 +1332,65 @@ class App(tk.Tk):
         self._populate_rename_tree(previews)
 
     def _populate_rename_tree(self, previews: list):
-        self.rename_tree.delete(*self.rename_tree.get_children())
-        base    = self.rstate.folders[0] if len(self.rstate.folders) == 1 else None
+        tree = self.rename_tree
+        tree.delete(*tree.get_children())
         changed = 0
-        for pv in previews:
+        for i, pv in enumerate(previews):
             if pv.error == "conflict":
                 tag, status = "conflict", "conflict"
             elif pv.error:
                 tag, status = "error", "error"
+            elif pv.changed and not pv.include:
+                tag, status = "skipped", "skipped"
             elif pv.changed:
                 tag, status = "changed", "will rename"
                 changed += 1
             else:
                 tag, status = "unchanged", "-"
-            rel = os.path.relpath(pv.folder, base) if base else pv.folder
-            self.rename_tree.insert("", "end",
-                values=(rel, pv.original, pv.proposed, status), tags=(tag,))
+            mod = self._mod_label(pv.folder)
+            use = ("☑" if pv.include else "☐") if pv.changed and not pv.error else ""
+            tree.insert("", "end", iid=str(i),
+                        values=(use, mod, self._rel_label(pv.folder, mod),
+                                pv.original, pv.proposed, status), tags=(tag,))
         self.rename_count_lbl.config(text="%d file(s) will be renamed" % changed)
         self._set_status("Rename preview: %d change(s)." % changed)
+
+    def _on_rename_click(self, event):
+        tree = self.rename_tree
+        if tree.identify_region(event.x, event.y) != "cell":
+            return
+        row = tree.identify_row(event.y)
+        col = tree.identify_column(event.x)
+        if row and col == "#1":
+            self._toggle_rename_row(row)
+        elif row and col == "#2":
+            mod = self._mod_label(self._rename_previews[int(row)].folder)
+            group = [p for p in self._rename_previews
+                     if p.changed and self._mod_label(p.folder) == mod]
+            new_state = not all(p.include for p in group)
+            for p in group:
+                p.include = new_state
+            self._populate_rename_tree(self._rename_previews)
+            tree.see(row)
+
+    def _toggle_rename_row(self, iid):
+        if not iid:
+            return
+        pv = self._rename_previews[int(iid)]
+        pv.include = not pv.include
+        self._populate_rename_tree(self._rename_previews)
+        self.rename_tree.see(iid)
+
+    def _toggle_all_renames(self, include: bool):
+        for pv in self._rename_previews:
+            pv.include = include
+        self._populate_rename_tree(self._rename_previews)
 
     def _apply_renames(self):
         if not self._rename_previews:
             messagebox.showwarning("No preview", "Run a preview first.")
             return
-        to_do = [p for p in self._rename_previews if p.changed and not p.error]
+        to_do = [p for p in self._rename_previews if p.changed and not p.error and p.include]
         if not to_do:
             messagebox.showinfo("Nothing to do", "No valid renames queued.")
             return
@@ -1138,16 +1404,14 @@ class App(tk.Tk):
         def worker():
             renamed_paths, errors = rt.apply_renames(to_do, backup)
             msg = "Done. %d renamed, %d error(s)." % (len(renamed_paths), errors)
-            self.after(0, lambda: self._set_status(msg))
+            self._ui(lambda: self._set_status(msg))
             if renamed_paths:
-                self.after(0, lambda p=renamed_paths: self._mark_affected(p))
-            self.after(0, lambda: self._populate_rename_tree(self._rename_previews))
+                self._ui(lambda p=renamed_paths: self._mark_affected(p))
+            self._ui(lambda: self._populate_rename_tree(self._rename_previews))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    # ══════════════════════════════════════════════════════════════════════════
-    #  Upload logic
-    # ══════════════════════════════════════════════════════════════════════════
+    # --- Upload logic ------------------------------------------------
 
     def _load_config_silent(self):
         saved = up.load_config()
@@ -1173,7 +1437,6 @@ class App(tk.Tk):
             for p in sorted(workshop_dir.iterdir())
             if p.is_dir() and up.is_mod_dir(p)
         ]
-        # Re-apply bridge flags from this session
         for row in self._rows:
             if str(row.path) in self._affected_dirs:
                 row.affected = True
@@ -1188,15 +1451,20 @@ class App(tk.Tk):
         for row in self._rows:
             if not row.matches(pattern, field):
                 continue
-            sub    = "Mod ID: " + (row.mod_id or "(none)")
+            sub, legacy = mod_row_labels(row.info)
             badge  = "●" if row.affected else ""
             colour = WARN if row.affected else FG_DIM
             self._checklist.add_row(row.var, row.title or row.name,
-                                    sub, badge, colour)
+                                    sub, badge, colour, legacy=legacy,
+                                    command=self._update_mod_count)
             visible += 1
+        self._visible_mods = visible
+        self._update_mod_count()
+
+    def _update_mod_count(self):
         selected = sum(1 for r in self._rows if r.var.get())
-        self._mod_count_var.set(
-            "%d of %d shown  •  %d selected" % (visible, len(self._rows), selected))
+        self._mod_count_var.set("%d of %d shown  •  %d selected" % (
+            getattr(self, "_visible_mods", 0), len(self._rows), selected))
 
     def _select_all_mods(self):
         for r in self._rows: r.var.set(True)
@@ -1244,36 +1512,54 @@ class App(tk.Tk):
 
         mod_dirs = [r.path for r in selected]
         dry_run  = self._dry_run_var.get()
+        options  = self._upload_options()
+
+        problems, notes = [], []
+        for d in mod_dirs:
+            p, n = up.preflight(d, components, options)
+            problems += ["%s: %s" % (d.name, x) for x in p]
+            notes += ["%s: %s" % (d.name, x) for x in n]
+        if problems and not dry_run:
+            shown = problems[:20] + (["... and %d more" % (len(problems) - 20)] if len(problems) > 20 else [])
+            if not messagebox.askyesno("Pre-upload checks",
+                    "The in-game uploader would flag these (SteamUploader won't stop you):\n\n- "
+                    + "\n- ".join(shown) + "\n\nUpload anyway?"):
+                return
 
         self._busy = True
         self._upload_status_var.set("Running...")
 
         def _thread():
             old = sys.stdout
-            sys.stdout = _TextRedirector(self._upload_log)
+            sys.stdout = _TextRedirector(self)
             try:
-                up.run_direct_upload(mod_dirs, uploader_exe, dry_run, components)
-                uploaded = {str(r.path) for r in selected}
-                self._affected_dirs -= uploaded
-                self.after(0, self._refresh_affected)
+                for line in problems + notes:
+                    print("  ! " + line)
+                if problems or notes:
+                    print()
+                up.run_direct_upload(mod_dirs, uploader_exe, dry_run, components, options)
+                if not dry_run:
+                    uploaded = {str(r.path) for r in selected}
+                    self._affected_dirs -= uploaded
+                    for r in selected:
+                        r.affected = False
+                    self._ui(self._refresh_affected)
             except Exception as e:
                 print("\nERROR: " + str(e) + "\n")
             finally:
                 sys.stdout = old
                 self._busy = False
-                self.after(0, lambda: self._upload_status_var.set("Ready"))
+                self._ui(lambda: self._upload_status_var.set("Ready"))
 
         threading.Thread(target=_thread, daemon=True).start()
 
-    # ══════════════════════════════════════════════════════════════════════════
-    #  Utilities
-    # ══════════════════════════════════════════════════════════════════════════
+    # --- Utilities ---------------------------------------------------
 
     def _set_status(self, msg: str):
         self.status_var.set(msg)
 
 
-# ── Entry point ────────────────────────────────────────────────────────────────
+# --- Entry point -------------------------------------------------
 
 if __name__ == "__main__":
     app = App()

@@ -1,0 +1,50 @@
+name: Build and Release
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - ".gitignore"
+      - ".gitattributes"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyInstaller
+        run: python -m pip install --upgrade pip pyinstaller
+
+      - name: Build exe
+        run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name "PZ SteamUploader Helper" py/app.py
+
+      - name: Rename for release
+        shell: bash
+        run: mv "dist/PZ SteamUploader Helper.exe" dist/PZ-SteamUploader-Helper.exe
+
+      - name: Replace release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest --cleanup-tag --yes || true
+          git log -1 --pretty=%B > notes.txt
+          gh release create latest dist/PZ-SteamUploader-Helper.exe \
+            --title "PZ SteamUploader Helper (build ${{ github.run_number }})" \
+            --notes-file notes.txt \
+            --target "$GITHUB_SHA" \
+            --latest

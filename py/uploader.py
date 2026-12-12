@@ -1,78 +1,66 @@
-# uploader.py — config, PZ file parsing, and direct Steam Workshop upload.
-# No tkinter. Can also run standalone as a CLI tool.
-
 import argparse
 import json
 import os
 import platform
 import re
+import struct
 import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
+PZ_APP_ID = 108600
+B42_MIN_VERSION = 42000
+STEAM_PREVIEW_MAX = 1024 * 1024
+GAME_PREVIEW_MAX = 1024000
+STEAM_DESCRIPTION_MAX = 8000
+BLOCKED_EXTENSIONS = (".exe", ".dll", ".bat", ".app", ".dylib", ".sh", ".so", ".zip")
+CONTENTS_ALLOWED = {"buildings", "creative", "mods"}
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
-# ═══════════════════════════════════════════════════════════════════════════════
-#  Constants
-# ═══════════════════════════════════════════════════════════════════════════════
-
-PZ_APP_ID = 108600   # Project Zomboid Steam App ID
-
-NEW_ITEM_ID_RE = re.compile(
-    r"item created successfully at workshop (\d+)", re.IGNORECASE)
+NEW_ITEM_ID_RE = re.compile(r"item created successfully at workshop (\d+)", re.IGNORECASE)
 
 VISIBILITY_MAP = {
-    "public":   0, "0": 0,
-    "friends":  1, "1": 1,
-    "private":  2, "2": 2, "hidden": 2,
+    "public": 0, "0": 0,
+    "friends": 1, "friendsonly": 1, "1": 1,
+    "private": 2, "hidden": 2, "2": 2,
     "unlisted": 3, "3": 3,
 }
 
-SCRIPT_DIR       = (Path(sys.executable).parent if getattr(sys, "frozen", False)
-                    else Path(__file__).parent.parent)
-CONFIG_PATH      = SCRIPT_DIR / "config.json"
+SCRIPT_DIR = (Path(sys.executable).parent if getattr(sys, "frozen", False)
+              else Path(__file__).parent.parent)
+CONFIG_PATH = SCRIPT_DIR / "config.json"
 DEFAULT_UPLOADER = SCRIPT_DIR / "steamUploader" / "SteamUploader.exe"
 
 
-# ═══════════════════════════════════════════════════════════════════════════════
-#  Config schema
-# ═══════════════════════════════════════════════════════════════════════════════
+# --- Config -------------------------------------------------------------------
 
 CONFIG_SCHEMA = [
     {
-        "key":     "workshop_dir",
-        "label":   "Workshop folder",
-        "prompt":  "Path to your Zomboid/Workshop folder",
+        "key": "workshop_dir",
+        "label": "Workshop folder",
+        "prompt": "Path to your Zomboid/Workshop folder",
         "default": None,
-        "type":    "path",
+        "type": "path",
     },
     {
-        "key":     "uploader_exe",
-        "label":   "SteamUploader.exe",
-        "prompt":  (
-            "Path to SteamUploader.exe\n"
-            "    (leave blank to skip)"
-        ),
+        "key": "uploader_exe",
+        "label": "SteamUploader.exe",
+        "prompt": "Path to SteamUploader.exe\n    (leave blank to skip)",
         "default": None,
-        "type":    "file",
+        "type": "file",
     },
 ]
 
-
-# ═══════════════════════════════════════════════════════════════════════════════
-#  Config
-# ═══════════════════════════════════════════════════════════════════════════════
 
 def _fill_runtime_defaults():
     for entry in CONFIG_SCHEMA:
         if entry["default"] is not None:
             continue
         if entry["key"] == "workshop_dir":
-            base = (
-                Path(os.environ.get("USERPROFILE", Path.home()))
-                if platform.system() == "Windows"
-                else Path.home()
-            )
+            base = (Path(os.environ.get("USERPROFILE", Path.home()))
+                    if platform.system() == "Windows" else Path.home())
             entry["default"] = str(base / "Zomboid" / "Workshop")
         elif entry["key"] == "uploader_exe":
             entry["default"] = str(DEFAULT_UPLOADER) if DEFAULT_UPLOADER.exists() else ""
@@ -92,31 +80,25 @@ def save_config(config: dict) -> None:
     with CONFIG_PATH.open("w", encoding="utf-8") as f:
         json.dump(config, f, indent=2, ensure_ascii=False)
         f.write("\n")
-    print("  Config saved to " + str(CONFIG_PATH))
 
 
 def _prompt_value(entry: dict, current) -> str:
-    kind    = entry.get("type", "str")
     display = str(current) if current not in (None, "") else "(none)"
     while True:
         print("\n  " + entry["prompt"])
         print("  Current: " + display)
-        raw    = input("  New value (Enter to keep): ").strip()
+        raw = input("  New value (Enter to keep): ").strip()
         chosen = raw if raw else (str(current) if current not in (None, "") else "")
-        if kind == "path":
-            p = Path(chosen) if chosen else None
-            if p and p.is_dir():
-                return str(p)
-            print("  Directory not found: " + (chosen or "(empty)"))
-        else:
+        if entry.get("type") != "path":
             return chosen
+        if chosen and Path(chosen).is_dir():
+            return chosen
+        print("  Directory not found: " + (chosen or "(empty)"))
 
 
-def resolve_config(saved: dict, force_prompt: bool,
-                   silent: bool = False) -> tuple:
-    # silent=True fills defaults without prompting (GUI use); silent=False prompts (CLI use)
+def resolve_config(saved: dict, force_prompt: bool, silent: bool = False) -> tuple:
     _fill_runtime_defaults()
-    config  = dict(saved)
+    config = dict(saved)
     changed = False
     missing = [e["key"] for e in CONFIG_SCHEMA if e["key"] not in config]
 
@@ -125,15 +107,14 @@ def resolve_config(saved: dict, force_prompt: bool,
         print("-" * 50)
 
     for entry in CONFIG_SCHEMA:
-        key         = entry["key"]
+        key = entry["key"]
         raw_current = config.get(key, entry.get("default", ""))
         if key not in config or force_prompt:
             if silent:
                 config[key] = str(raw_current or "")
             else:
                 new_val = _prompt_value(entry, raw_current)
-                if new_val != str(raw_current or ""):
-                    changed = True
+                changed |= new_val != str(raw_current or "")
                 config[key] = new_val
 
     return config, changed
@@ -147,14 +128,11 @@ def config_to_settings(config: dict) -> dict:
     }
 
 
-# ═══════════════════════════════════════════════════════════════════════════════
-#  PZ file parsing
-# ═══════════════════════════════════════════════════════════════════════════════
+# --- PZ file parsing ----------------------------------------------------------
 
 def parse_kv_file(path: Path) -> dict:
-    # Parses key=value files (workshop.txt / mod.info); multi-line description= is joined
-    result      = {}
-    desc_lines  = []
+    result = {}
+    desc_lines = []
     current_key = None
 
     if not path.exists():
@@ -162,28 +140,28 @@ def parse_kv_file(path: Path) -> dict:
 
     with path.open(encoding="utf-8", errors="replace") as f:
         for raw_line in f:
-            line = raw_line.rstrip("\n")
+            line = raw_line.rstrip("\r\n")
 
-            if (current_key and current_key != "description"
-                    and line and line[0] in (" ", "\t")):
+            if current_key and current_key != "description" and line and line[0] in (" ", "\t"):
                 result[current_key] += "\n" + line.strip()
                 continue
 
             stripped = line.strip()
-            if not stripped or stripped.startswith("#"):
+            if not stripped or stripped.startswith(("#", "//")):
                 current_key = None
                 continue
 
             if "=" in stripped:
                 key, _, value = stripped.partition("=")
-                key   = key.strip().lower()
+                key = key.strip().lower()
                 value = value.strip()
                 if key == "description":
                     desc_lines.append(value)
-                    current_key = "description"
+                elif key == "id":
+                    result.setdefault(key, value)
                 else:
                     result[key] = value
-                    current_key = key
+                current_key = key
             else:
                 current_key = None
 
@@ -199,17 +177,7 @@ def parse_tags(raw: str) -> list:
     return [t.strip() for t in raw.split(sep) if t.strip()]
 
 
-def find_preview(mod_dir: Path) -> Path | None:
-    for name in ("preview.png", "preview.jpg", "preview.gif", "preview.jpeg"):
-        p = mod_dir / name
-        if p.exists():
-            return p
-    return None
-
-
 def write_workshop_id(workshop_txt: Path, new_id: str) -> None:
-    # Sets id= in an existing workshop.txt (preserving other lines), or
-    # creates a minimal one if it doesn't exist yet.
     if not workshop_txt.exists():
         workshop_txt.write_text("id=" + new_id + "\n", encoding="utf-8")
         return
@@ -220,11 +188,8 @@ def write_workshop_id(workshop_txt: Path, new_id: str) -> None:
             lines[i] = "id=" + new_id
             break
     else:
-        insert_at = 0
-        for i, line in enumerate(lines):
-            if line.strip().lower().startswith("version="):
-                insert_at = i + 1
-                break
+        insert_at = next((i + 1 for i, line in enumerate(lines)
+                          if line.strip().lower().startswith("version=")), 0)
         lines.insert(insert_at, "id=" + new_id)
 
     workshop_txt.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -235,47 +200,132 @@ def is_mod_dir(path: Path) -> bool:
 
 
 def get_all_mod_dirs(workshop_dir: Path) -> list:
-    return sorted(p for p in workshop_dir.iterdir()
-                  if p.is_dir() and is_mod_dir(p))
+    return sorted(p for p in workshop_dir.iterdir() if p.is_dir() and is_mod_dir(p))
 
 
-def _first_mod_info_kv(mod_dir: Path) -> dict:
-    contents_mods = mod_dir / "Contents" / "mods"
-    if contents_mods.is_dir():
-        for sub in sorted(contents_mods.iterdir()):
-            kv = parse_kv_file(sub / "mod.info")
-            if kv:
-                return kv
-    return {}
+def version_from_name(name: str) -> int:
+    def to_int(s):
+        try:
+            return int(s)
+        except ValueError:
+            return 0
+    parts = name.split(".")
+    if len(parts) == 1:
+        return to_int(parts[0]) * 1000
+    return to_int(parts[0]) * 1000 + min(to_int(parts[1]), 999)
 
 
-# ═══════════════════════════════════════════════════════════════════════════════
-#  Mod metadata  (no tkinter state)
-# ═══════════════════════════════════════════════════════════════════════════════
+def _mod_id(kv: dict) -> str:
+    return (kv.get("id") or kv.get("modid") or "").strip()
+
+
+def _map_folders(media_dir: Path) -> list:
+    maps_dir = media_dir / "maps"
+    if not maps_dir.is_dir():
+        return []
+    return [d.name for d in sorted(maps_dir.iterdir()) if (d / "map.info").is_file()]
+
+
+@dataclass
+class ModFolder:
+    folder: str
+    root: Path
+    name: str
+    b42_ids: list
+    b42_infos: list
+    b42_maps: list
+    b41_id: str
+    b41_info: Path | None
+    b41_maps: list
+
+
+def collect_mods(mod_dir: Path) -> list:
+    """Mirrors the game's Contents/mods scan: B42 reads common/ and 42+ version folders, B41 the root mod.info."""
+    mods_root = mod_dir / "Contents" / "mods"
+    if not mods_root.is_dir():
+        return []
+
+    mods = []
+    for root in sorted(p for p in mods_root.iterdir() if p.is_dir()):
+        b42_ids, b42_infos, b42_maps = [], [], []
+        name = None
+        for sub in sorted(p for p in root.iterdir() if p.is_dir()):
+            if sub.name != "common" and version_from_name(sub.name) < B42_MIN_VERSION:
+                continue
+            info_path = sub / "mod.info"
+            if info_path.is_file():
+                kv = parse_kv_file(info_path)
+                b42_infos.append(info_path)
+                mid = _mod_id(kv)
+                if mid and mid not in b42_ids:
+                    b42_ids.append(mid)
+                if sub.name != "common" or name is None:
+                    name = kv.get("name") or name
+            b42_maps += [m for m in _map_folders(sub / "media") if m not in b42_maps]
+
+        legacy = root / "mod.info"
+        legacy_kv = parse_kv_file(legacy) if legacy.is_file() else {}
+        mods.append(ModFolder(
+            folder=root.name, root=root,
+            name=name or legacy_kv.get("name") or root.name,
+            b42_ids=b42_ids, b42_infos=b42_infos, b42_maps=b42_maps,
+            b41_id=_mod_id(legacy_kv), b41_info=legacy if legacy_kv else None,
+            b41_maps=_map_folders(root / "media"),
+        ))
+    return mods
+
+
+def footer_lines(workshop_id, mods: list) -> list:
+    """[(text, is_legacy)] in the game's footer order, with B41-only entries after the B42 ones."""
+    lines = [("Workshop ID: " + str(workshop_id), False)] if workshop_id else []
+
+    b42_ids, b42_maps, legacy_ids, legacy_maps = [], [], [], []
+    for mod in mods:
+        b42_ids += [i for i in mod.b42_ids if i not in b42_ids]
+        b42_maps += [m for m in mod.b42_maps if m not in b42_maps]
+    for mod in mods:
+        if mod.b41_id and mod.b41_id not in b42_ids and mod.b41_id not in legacy_ids:
+            legacy_ids.append(mod.b41_id)
+        legacy_maps += [m for m in mod.b41_maps if m not in b42_maps and m not in legacy_maps]
+
+    lines += [("Mod ID: " + i, False) for i in b42_ids]
+    lines += [("Mod ID (B41): " + i, True) for i in legacy_ids]
+    lines += [("Map Folder: " + m, False) for m in b42_maps]
+    lines += [("Map Folder (B41): " + m, True) for m in legacy_maps]
+    return lines
+
+
+def submit_description(desc: str, workshop_id, mods: list) -> str:
+    footer = "\n".join(text for text, _ in footer_lines(workshop_id, mods))
+    desc = desc.rstrip()
+    return desc + "\n\n" + footer if desc else footer
+
 
 class ModInfo:
-    """Pure data object for one mod folder; GUI selection state lives in app.py."""
-
     def __init__(self, mod_dir: Path):
-        self.path  = mod_dir
-        self.name  = mod_dir.name
+        self.path = mod_dir
+        self.name = mod_dir.name
 
-        kv         = parse_kv_file(mod_dir / "workshop.txt")
+        kv = parse_kv_file(mod_dir / "workshop.txt")
         self.title = kv.get("title", mod_dir.name)
+        self.workshop_id = kv.get("id", "")
 
-        info_kv     = _first_mod_info_kv(mod_dir)
-        self.mod_id = info_kv.get("modid", info_kv.get("id", ""))
+        self.mods = collect_mods(mod_dir)
+        self.b42_ids = list(dict.fromkeys(i for m in self.mods for i in m.b42_ids))
+        self.b41_ids = list(dict.fromkeys(
+            m.b41_id for m in self.mods if m.b41_id and m.b41_id not in self.b42_ids))
+
+    @property
+    def mod_id(self) -> str:
+        return ", ".join(self.b42_ids or self.b41_ids)
 
     def matches(self, pattern: str, field: str) -> bool:
         terms = pattern.strip()
         if not terms:
             return True
-        targets = [self.mod_id] if field == "modid" else [self.name, self.title]
+        targets = self.b42_ids + self.b41_ids if field == "modid" else [self.name, self.title]
         try:
-            return all(
-                any(re.search(t, s, re.IGNORECASE) for s in targets)
-                for t in terms.split()
-            )
+            return all(any(re.search(t, s, re.IGNORECASE) for s in targets) for t in terms.split())
         except re.error:
             return True
 
@@ -283,55 +333,141 @@ class ModInfo:
         return "ModInfo(%s)" % self.name
 
 
-# ═══════════════════════════════════════════════════════════════════════════════
-#  Upload helpers
-# ═══════════════════════════════════════════════════════════════════════════════
+# --- Preview ------------------------------------------------------------------
 
-def _get_mod_ids(contents_path: str) -> list:
-    mod_ids  = []
-    mods_dir = Path(contents_path) / "mods"
-    if mods_dir.is_dir():
-        for sub in sorted(mods_dir.iterdir()):
-            kv  = parse_kv_file(sub / "mod.info")
-            mid = kv.get("modid", kv.get("id", "")).strip()
-            if mid:
-                mod_ids.append(mid)
-    return mod_ids
-
-
-def _write_desc_temp(desc_text: str, workshopid, mod_ids: list) -> Path | None:
-    # Appends a "Workshop ID / Mod ID" footer after a blank line, per PZ convention
+def image_info(path: Path) -> dict | None:
+    """Format and dimensions from the file header (PNG, GIF, JPEG)."""
     try:
-        footer = [""]
-        if workshopid:
-            footer.append("Workshop ID: " + str(workshopid))
-        for mid in mod_ids:
-            footer.append("Mod ID: " + mid)
-        text = desc_text.rstrip() + "\n" + "\n".join(footer) + "\n"
+        with path.open("rb") as f:
+            head = f.read(32)
+            if head.startswith(b"\x89PNG\r\n\x1a\n"):
+                w, h = struct.unpack(">II", head[16:24])
+                return {"format": "PNG", "width": w, "height": h}
+            if head[:6] in (b"GIF87a", b"GIF89a"):
+                w, h = struct.unpack("<HH", head[6:10])
+                return {"format": "GIF", "width": w, "height": h}
+            if head[:2] == b"\xff\xd8":
+                f.seek(2)
+                while True:
+                    marker = f.read(2)
+                    if len(marker) < 2 or marker[0] != 0xFF:
+                        return {"format": "JPEG", "width": 0, "height": 0}
+                    length = struct.unpack(">H", f.read(2))[0]
+                    if 0xC0 <= marker[1] <= 0xCF and marker[1] not in (0xC4, 0xC8, 0xCC):
+                        h, w = struct.unpack(">xHH", f.read(5))
+                        return {"format": "JPEG", "width": w, "height": h}
+                    f.seek(length - 2, 1)
+    except OSError:
+        pass
+    return None
 
-        tmp = tempfile.NamedTemporaryFile(
-            mode="w", suffix=".bbcode", delete=False, encoding="utf-8"
-        )
-        tmp.write(text)
-        tmp.close()
-        return Path(tmp.name)
-    except OSError as e:
-        print("    WARNING: could not write description temp file (" + str(e) + ")")
-        return None
+
+def preview_candidates(mod_dir: Path, mods: list) -> list:
+    """Ordered (path, source): mod.info preview=, workshop preview.*, mod.info poster=."""
+    def from_mod_infos(key):
+        found = []
+        for mod in mods:
+            for info_path in mod.b42_infos + ([mod.b41_info] if mod.b41_info else []):
+                value = parse_kv_file(info_path).get(key)
+                if value:
+                    for base in (info_path.parent, mod.root / "common", mod_dir):
+                        found.append((base / value, "mod.info %s= (%s)" % (key, mod.folder)))
+        return found
+
+    root = [(mod_dir / n, "workshop " + n)
+            for n in ("preview.png", "preview.jpg", "preview.jpeg", "preview.gif")]
+    return from_mod_infos("preview") + root + from_mod_infos("poster")
 
 
-#: The three independently-toggleable pieces of an upload.
+def resolve_preview(mod_dir: Path, mods: list, prefer_ext: str | None = None) -> tuple:
+    candidates = preview_candidates(mod_dir, mods)
+    if prefer_ext:
+        ext = "." + prefer_ext.strip().lstrip(".")
+        for path, source in candidates:
+            alt = path.with_suffix(ext)
+            if alt.is_file():
+                return alt, source + ", " + ext + " preferred"
+    for path, source in candidates:
+        if path.is_file():
+            return path, source
+    return None, ""
+
+
+def check_preview(path: Path) -> tuple:
+    """(steam_errors, game_notes, info). Steam errors block the preview; game notes are informational."""
+    if not path or not path.is_file():
+        return ["Preview image not found."], [], None
+
+    size = path.stat().st_size
+    info = image_info(path)
+    errors, notes = [], []
+    if info is None:
+        return ["Not a PNG, JPG or GIF (Steam's accepted preview formats)."], [], None
+    info["size"] = size
+
+    if size > STEAM_PREVIEW_MAX:
+        errors.append("%d KB is over Steam's 1 MiB preview limit." % (size // 1024))
+    if info["format"] != "PNG":
+        notes.append(info["format"] + " (game requires PNG)")
+    w, h = info["width"], info["height"]
+    if w and (w != h or w not in (256, 512)):
+        notes.append("%dx%d (game requires 256x256 or 512x512)" % (w, h))
+    if GAME_PREVIEW_MAX < size <= STEAM_PREVIEW_MAX:
+        notes.append("over the game's 1,024,000 byte cap")
+    if path.name != "preview.png":
+        notes.append("named " + path.name + " (game only uploads preview.png)")
+    return errors, notes, info
+
+
+# --- Content checks (mirrors SteamWorkshopItem.validateContents) --------------
+
+def check_contents(mod_dir: Path, mods: list) -> list:
+    contents = mod_dir / "Contents"
+    if not contents.is_dir():
+        return ["Missing Contents folder."]
+
+    issues = []
+    for entry in sorted(contents.iterdir()):
+        if not entry.is_dir():
+            issues.append("File not allowed directly in Contents: " + entry.name)
+        elif entry.name not in CONTENTS_ALLOWED:
+            issues.append("Folder not allowed in Contents: %s (allowed: buildings, creative, mods)" % entry.name)
+
+    mods_root = contents / "mods"
+    if mods_root.is_dir():
+        issues += ["File not allowed in Contents/mods: " + p.name
+                   for p in sorted(mods_root.iterdir()) if not p.is_dir()]
+    for mod in mods:
+        if not mod.b42_infos:
+            issues.append(mod.folder + ": no B42 mod.info (common/ or 42/), B42 won't load it.")
+        elif not mod.b42_ids:
+            issues.append(mod.folder + ": B42 mod.info has no id= line.")
+
+    for dirpath, _, files in os.walk(contents):
+        for name in files:
+            if name.endswith(BLOCKED_EXTENSIONS) and not name.lower().endswith("pyramid.zip"):
+                issues.append("Blocked file type: " + os.path.relpath(os.path.join(dirpath, name), contents))
+    return issues
+
+
+# --- Upload -------------------------------------------------------------------
+
 UPLOAD_COMPONENTS = ("contents", "desc_tags", "preview")
 
 _COMPONENT_LABELS = {
-    "contents":  "Contents",
+    "contents": "Contents",
     "desc_tags": "Description + Tags",
-    "preview":   "Preview",
+    "preview": "Preview",
 }
 
 
+@dataclass
+class UploadOptions:
+    prefer_ext: str | None = None
+    patch_note: str = ""
+
+
 def describe_components(components) -> str:
-    # Human-readable summary of which pieces are included in an upload.
     comp_set = set(components)
     if comp_set >= set(UPLOAD_COMPONENTS):
         return "Full (Contents + Description/Tags + Preview)"
@@ -339,136 +475,145 @@ def describe_components(components) -> str:
     return " + ".join(labels) if labels else "(nothing selected)"
 
 
-def _build_cmd(exe: Path, mod_dir: Path, workshop_kv: dict,
-               mod_info_kv: dict, components,
-               tmp_desc: Path | None) -> list:
-    raw_wid    = workshop_kv.get("id") or workshop_kv.get("publishedfileid")
-    workshopid = int(raw_wid) if raw_wid and str(raw_wid).isdigit() else None
+def _write_temp(text: str, suffix: str) -> Path:
+    tmp = tempfile.NamedTemporaryFile(mode="w", suffix=suffix, delete=False, encoding="utf-8")
+    tmp.write(text)
+    tmp.close()
+    return Path(tmp.name)
+
+
+def preflight(mod_dir: Path, components, options: UploadOptions) -> tuple:
+    """(problems, notes) for one mod before uploading."""
+    mods = collect_mods(mod_dir)
+    problems, notes = [], []
+    if "contents" in components:
+        problems += check_contents(mod_dir, mods)
+    if "desc_tags" in components:
+        kv = parse_kv_file(mod_dir / "workshop.txt")
+        desc = submit_description(kv.get("description", ""), kv.get("id"), mods)
+        if len(desc.encode("utf-8")) > STEAM_DESCRIPTION_MAX:
+            problems.append("Description + footer is over Steam's 8000 byte limit.")
+    if "preview" in components:
+        preview, _ = resolve_preview(mod_dir, mods, options.prefer_ext)
+        errors, game_notes, _ = check_preview(preview)
+        problems += ["Preview: " + e + " It will be skipped." for e in errors]
+        if game_notes:
+            notes.append("Preview would fail the in-game uploader: " + "; ".join(game_notes))
+    return problems, notes
+
+
+def build_command(exe: Path, mod_dir: Path, components, options: UploadOptions, temp_files: list) -> list:
+    workshop_kv = parse_kv_file(mod_dir / "workshop.txt")
+    mods = collect_mods(mod_dir)
+    raw_wid = workshop_kv.get("id") or workshop_kv.get("publishedfileid")
+    workshopid = raw_wid if raw_wid and raw_wid.isdigit() else None
 
     cmd = [str(exe), "-a", str(PZ_APP_ID)]
-
-    if workshopid:
-        cmd += ["-w", str(workshopid)]
-    else:
-        cmd.append("--new")
-
+    cmd += ["-w", workshopid] if workshopid else ["--new"]
     title = workshop_kv.get("title", "").strip() or mod_dir.name
     cmd += ["-t", title]
 
     if "desc_tags" in components:
-        if tmp_desc and tmp_desc.exists():
-            cmd += ["-d", str(tmp_desc)]
+        desc = submit_description(workshop_kv.get("description", ""), workshopid, mods)
+        for text, _ in footer_lines(workshopid, mods):
+            print("    Footer: " + text)
+        desc_file = _write_temp(desc + "\n", ".bbcode")
+        temp_files.append(desc_file)
+        cmd += ["-d", str(desc_file)]
 
-        tags = parse_tags(workshop_kv.get("tags") or mod_info_kv.get("tags") or "")
+        tags = parse_tags(workshop_kv.get("tags", ""))
         if tags:
             cmd += ["-T", ",".join(tags)]
+
+        if title == "Mod Template":
+            cmd += ["--visibility", "2"]
+        elif workshop_kv.get("visibility", "").lower() in VISIBILITY_MAP:
+            cmd += ["--visibility", str(VISIBILITY_MAP[workshop_kv["visibility"].lower()])]
 
     if "contents" in components:
         contents = mod_dir / "Contents"
         if contents.is_dir():
             cmd += ["-c", str(contents)]
+        if options.patch_note.strip():
+            note_file = _write_temp(options.patch_note.strip() + "\n", ".bbcode")
+            temp_files.append(note_file)
+            cmd += ["--patchNote", str(note_file)]
 
     if "preview" in components:
-        preview = find_preview(mod_dir)
-        if preview:
-            print("    Preview: " + str(preview))
+        preview, source = resolve_preview(mod_dir, mods, options.prefer_ext)
+        errors, notes, info = check_preview(preview)
+        if errors:
+            print("    Preview skipped: " + " ".join(errors))
+        else:
+            print("    Preview: %s  [%s, %s %dx%d, %d KB]" % (
+                preview, source, info["format"], info["width"], info["height"], info["size"] // 1024))
+            if notes:
+                print("      In-game uploader would reject: " + "; ".join(notes))
             cmd += ["-p", str(preview)]
 
     return cmd
 
 
-# ═══════════════════════════════════════════════════════════════════════════════
-#  Direct upload
-# ═══════════════════════════════════════════════════════════════════════════════
-
-def run_direct_upload(mod_dirs: list, uploader_exe: Path | None,
-                      dry_run: bool,
-                      components=frozenset(UPLOAD_COMPONENTS)) -> None:
+def run_direct_upload(mod_dirs: list, uploader_exe: Path | None, dry_run: bool,
+                      components=frozenset(UPLOAD_COMPONENTS), options: UploadOptions | None = None) -> None:
+    options = options or UploadOptions()
     if uploader_exe is None:
         print("  No SteamUploader.exe configured.\n")
         return
-
     if not uploader_exe.exists() and not dry_run:
         print("  ERROR: Uploader not found at " + str(uploader_exe) + "\n")
         return
-
     if not components:
-        print("  Nothing selected to upload (Contents / Desc+Tags / Preview "
-              "are all unchecked).\n")
+        print("  Nothing selected to upload (Contents / Desc+Tags / Preview are all unchecked).\n")
         return
 
-    print("  Uploading " + str(len(mod_dirs)) + " mod(s)\n")
+    print("  Uploading %d mod(s)\n" % len(mod_dirs))
     ok = fail = 0
+    label = describe_components(components)
 
     for mod_dir in mod_dirs:
         print("  [" + mod_dir.name + "]")
-        tmp_desc = None
-
+        temp_files = []
         try:
-            workshop_kv = parse_kv_file(mod_dir / "workshop.txt")
-            mod_info_kv = _first_mod_info_kv(mod_dir)
-
-            raw_wid    = workshop_kv.get("id") or workshop_kv.get("publishedfileid")
-            workshopid = int(raw_wid) if raw_wid and str(raw_wid).isdigit() else None
-
-            if "desc_tags" in components:
-                desc_text = workshop_kv.get("description", "").strip()
-                mod_ids   = (_get_mod_ids(str(mod_dir / "Contents"))
-                             if (mod_dir / "Contents").is_dir() else [])
-
-                tmp_desc = _write_desc_temp(desc_text, workshopid, mod_ids)
-                if tmp_desc:
-                    parts = (["Workshop ID: " + str(workshopid)] if workshopid else []) + \
-                            ["Mod ID: " + m for m in mod_ids]
-                    if parts:
-                        print("    Footer: " + " | ".join(parts))
-
-            cmd = _build_cmd(uploader_exe, mod_dir, workshop_kv,
-                             mod_info_kv, components, tmp_desc)
-
-            label = describe_components(components)
+            cmd = build_command(uploader_exe, mod_dir, components, options, temp_files)
             if dry_run:
                 print("    DRY RUN (" + label + ") - would run:")
                 print("      " + subprocess.list2cmdline(cmd))
                 ok += 1
-            else:
-                print("    Mode: " + label)
-                print("    Command: " + subprocess.list2cmdline(cmd))
-                result = subprocess.run(cmd, capture_output=True, text=True)
-                out    = (result.stdout + result.stderr).strip()
-                if result.returncode == 0:
-                    print("    OK")
-                    for line in out.splitlines():
-                        print("      " + line)
-                    if workshopid is None:
-                        match = NEW_ITEM_ID_RE.search(out)
-                        if match:
-                            new_id = match.group(1)
-                            write_workshop_id(mod_dir / "workshop.txt", new_id)
-                            print("    New Workshop ID " + new_id +
-                                  " saved to workshop.txt")
-                        else:
-                            print("    WARNING: could not detect the new "
-                                  "Workshop ID in the output; workshop.txt "
-                                  "was not updated, so the next upload will "
-                                  "create a duplicate item until id= is set "
-                                  "manually.")
-                    ok += 1
-                else:
-                    print("    FAILED (exit " + str(result.returncode) + ")")
-                    for line in out.splitlines():
-                        print("      " + line)
-                    fail += 1
+                continue
 
+            print("    Mode: " + label)
+            print("    Command: " + subprocess.list2cmdline(cmd))
+            result = subprocess.run(cmd, capture_output=True, text=True, cwd=uploader_exe.parent,
+                                    stdin=subprocess.DEVNULL, creationflags=NO_WINDOW, timeout=60 * 30)
+            out = (result.stdout + result.stderr).strip()
+            for line in out.splitlines():
+                print("      " + line)
+            if result.returncode != 0:
+                print("    FAILED (exit %d)" % result.returncode)
+                fail += 1
+                continue
+
+            print("    OK")
+            ok += 1
+            if "--new" in cmd:
+                match = NEW_ITEM_ID_RE.search(out)
+                if match:
+                    write_workshop_id(mod_dir / "workshop.txt", match.group(1))
+                    print("    New Workshop ID " + match.group(1) + " saved to workshop.txt")
+                else:
+                    print("    WARNING: new Workshop ID not found in the output. Set id= in "
+                          "workshop.txt by hand, or the next upload creates a duplicate item.")
+        except subprocess.TimeoutExpired:
+            print("    FAILED: SteamUploader timed out after 30 minutes")
+            fail += 1
         except Exception as e:
             print("    ERROR: " + str(e))
             fail += 1
-
         finally:
-            if tmp_desc and tmp_desc.exists():
-                tmp_desc.unlink(missing_ok=True)
-
-        print()
+            for tmp in temp_files:
+                tmp.unlink(missing_ok=True)
+            print()
 
     print("-" * 50)
     print("  OK     : " + str(ok))
@@ -477,16 +622,11 @@ def run_direct_upload(mod_dirs: list, uploader_exe: Path | None,
     print()
 
 
-# ═══════════════════════════════════════════════════════════════════════════════
-#  CLI entry point
-# ═══════════════════════════════════════════════════════════════════════════════
-
 def main():
-    parser = argparse.ArgumentParser(
-        description="Upload Project Zomboid mods to the Steam Workshop."
-    )
+    parser = argparse.ArgumentParser(description="Upload Project Zomboid mods to the Steam Workshop.")
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--reset",   action="store_true")
+    parser.add_argument("--reset", action="store_true")
+    parser.add_argument("--prefer", metavar="EXT", help="prefer this preview extension, e.g. gif")
     args = parser.parse_args()
 
     print("=" * 50)
@@ -497,7 +637,7 @@ def main():
         CONFIG_PATH.unlink()
         print("\n  Config reset.\n")
 
-    saved           = load_config()
+    saved = load_config()
     config, changed = resolve_config(saved, force_prompt=args.reset)
 
     print("\nSettings:")
@@ -505,20 +645,19 @@ def main():
         print("  %-22s : %s" % (entry["label"], config.get(entry["key"]) or "(not set)"))
 
     if changed or any(e["key"] not in saved for e in CONFIG_SCHEMA):
-        print()
         save_config(config)
+        print("  Config saved to " + str(CONFIG_PATH))
 
-    settings     = config_to_settings(config)
+    settings = config_to_settings(config)
     workshop_dir = settings["workshop_dir"]
-    uploader_exe = settings["uploader_exe"]
-
     if not workshop_dir or not workshop_dir.is_dir():
         print("\nERROR: Workshop directory not found: " + str(workshop_dir))
         sys.exit(1)
 
     mod_dirs = get_all_mod_dirs(workshop_dir)
-    print("\n  Found " + str(len(mod_dirs)) + " mod(s).\n")
-    run_direct_upload(mod_dirs, uploader_exe, args.dry_run)
+    print("\n  Found %d mod(s).\n" % len(mod_dirs))
+    run_direct_upload(mod_dirs, settings["uploader_exe"], args.dry_run,
+                      options=UploadOptions(prefer_ext=args.prefer))
 
 
 if __name__ == "__main__":
